@@ -14,6 +14,7 @@
     xlsx: { url: 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js', global: 'XLSX' },
     pptx: { url: 'https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js', global: 'PptxGenJS' },
     pdfjs: { url: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js', global: 'pdfjsLib' },
+    mp4muxer: { url: 'https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.2/build/mp4-muxer.js', global: 'Mp4Muxer' },
     pyodide: { url: PY + 'pyodide.js', global: 'loadPyodide', noAlt: true },
   };
   const cache = {};
@@ -26,10 +27,11 @@
   function inject(url) {
     return new Promise((res, rej) => {
       const s = document.createElement('script');
+      const t = setTimeout(() => { s.remove(); rej(new Error('Timed out loading ' + url)); }, 25000);
       s.src = url;
       s.async = true;
-      s.onload = () => res();
-      s.onerror = () => rej(new Error('Failed to load ' + url));
+      s.onload = () => { clearTimeout(t); res(); };
+      s.onerror = () => { clearTimeout(t); s.remove(); rej(new Error('Failed to load ' + url + ' — check your internet connection')); };
       document.head.appendChild(s);
     });
   }

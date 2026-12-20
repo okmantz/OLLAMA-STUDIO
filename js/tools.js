@@ -533,5 +533,15 @@
     }
   }
 
-  OS.tools = { defs, defMap, run, coerce, kb, slug };
+  /* Lets other modules (tools2.js, subagent.js) add tools without editing this file. */
+  function register(d, fn) {
+    const name = d.function.name;
+    const i = defs.findIndex((x) => x.function.name === name);
+    if (i >= 0) defs.splice(i, 1);
+    defs.push(d);
+    defMap[name] = d.function;
+    impls[name] = fn;
+  }
+
+  OS.tools = { defs, defMap, run, coerce, kb, slug, register, h: { save, result, outPath, P, def, parseMaybe, ext, setExt, dirname, create_code_project } };
 })(typeof window !== 'undefined' ? window : globalThis);

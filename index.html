@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/app.css?v=2.0.0">
 </head>
 <body>
 <div id="app">
@@ -28,11 +28,12 @@
       <div><b>Ollama Studio</b><small>Autonomous creation agent</small></div>
     </div>
     <button id="newChat" class="btn primary wide"><svg class="ic"><use href="#i-plus"/></svg>New chat</button>
-    <div class="sidelabel">Recent</div>
+    <div class="sidehead"><div class="sidelabel">Recent</div><button id="clearChats" class="linkbtn" title="Delete all chats">Clear all</button></div>
+    <div class="chatsearch"><svg class="ic"><use href="#i-search"/></svg><input id="chatSearch" placeholder="Search chats" autocomplete="off" aria-label="Search chats"></div>
     <nav id="chatList"></nav>
     <div class="sidefoot">
       <button id="connPill" class="conn" title="Connection status"><i class="dot"></i><span>Checking…</span></button>
-      <button id="openSettings" class="btn ghost wide"><svg class="ic"><use href="#i-sliders"/></svg>Settings</button>
+      <div class="footrow"><button id="openMemory" class="btn ghost" title="Notes the AI keeps about you"><svg class="ic"><use href="#i-brain"/></svg>Memory<b id="memCount" class="count"></b></button><button id="openSettings" class="btn ghost"><svg class="ic"><use href="#i-sliders"/></svg>Settings</button></div>
     </div>
   </aside>
 
@@ -133,18 +134,35 @@
     <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
     <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></symbol>
+    <symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 3A3.5 3.5 0 0 0 6 6.5v.3A3.5 3.5 0 0 0 4 10a3.5 3.5 0 0 0 1.2 2.6A3.5 3.5 0 0 0 6 17.5 3.5 3.5 0 0 0 9.5 21 2.5 2.5 0 0 0 12 18.5v-14A2.5 2.5 0 0 0 9.5 3zM14.5 3A3.5 3.5 0 0 1 18 6.5v.3A3.5 3.5 0 0 1 20 10a3.5 3.5 0 0 1-1.2 2.6 3.5 3.5 0 0 1-.8 4.9A3.5 3.5 0 0 1 14.5 21 2.5 2.5 0 0 1 12 18.5"/></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><path d="M3 6h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3zM17 10l4-2v8l-4-2"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c2.5 2.7 3.5 5.7 3.5 9s-1 6.3-3.5 9c-2.5-2.7-3.5-5.7-3.5-9S9.5 5.7 12 3z"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 20v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 20v-1a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/></symbol>
+    <symbol id="i-site" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM3 9h18M7 7h.01M10 7h.01"/></symbol>
   </defs>
 </svg>
 
-<script src="js/libs.js"></script>
-<script src="js/store.js"></script>
-<script src="js/md.js"></script>
-<script src="js/builders.js"></script>
-<script src="js/verify.js"></script>
-<script src="js/tools.js"></script>
-<script src="js/ollama.js"></script>
-<script src="js/agent.js"></script>
-<script src="js/viewer.js"></script>
-<script src="js/app.js"></script>
+<script src="js/libs.js?v=2.0.0"></script>
+<script src="js/store.js?v=2.0.0"></script>
+<script src="js/data.js?v=2.0.0"></script>
+<script src="js/md.js?v=2.0.0"></script>
+<script src="js/builders.js?v=2.0.0"></script>
+<script src="js/verify.js?v=2.0.0"></script>
+<script src="js/tools.js?v=2.0.0"></script>
+<script src="js/tools2.js?v=2.0.0"></script>
+<script src="js/ollama.js?v=2.0.0"></script>
+<script src="js/agent.js?v=2.0.0"></script>
+<script src="js/subagent.js?v=2.0.0"></script>
+<script src="js/setup.js?v=2.0.0"></script>
+<script src="js/viewer.js?v=2.0.0"></script>
+<script src="js/app.js?v=2.0.0"></script>
+
+<script>
+/* If any script failed to load (offline, stale cache, blocked CDN), say so instead of showing a dead page. */
+setTimeout(function () {
+  if (window.OSApp) return;
+  document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed;inset:0;z-index:99;display:grid;place-items:center;background:#07080d;color:#eef0f7;font:15px/1.6 system-ui;padding:24px;text-align:center"><div style="max-width:440px"><h2 style="margin:0 0 8px">Ollama Studio could not start</h2><p style="color:#8d93a8">A file failed to load (usually a stale cache or a connection hiccup). Press <b>Ctrl+Shift+R</b> (Cmd+Shift+R on Mac) to reload everything fresh.</p><button onclick="navigator.serviceWorker&&navigator.serviceWorker.getRegistrations().then(function(r){return Promise.all(r.map(function(x){return x.unregister()}))}).finally(function(){caches&&caches.keys().then(function(k){return Promise.all(k.map(function(c){return caches.delete(c)}))}).finally(function(){location.reload()})})" style="margin-top:10px;padding:10px 16px;border-radius:10px;border:0;background:#8b8fff;color:#07080d;font-weight:600;cursor:pointer">Reset cache &amp; reload</button></div></div>');
+}, 4000);
+</script>
 </body>
 </html>

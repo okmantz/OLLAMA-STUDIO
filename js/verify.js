@@ -72,10 +72,23 @@
     if (e === 'xlsx' || e === 'xls' || e === 'xlsm') { const r = await xlsxInfo(rec.blob); return { kind: 'xlsx', text: r.text, info: { sheets: r.sheets.map((s) => s.name + ' ' + s.range), formulas: r.formulas } }; }
     if (e === 'pdf') { const r = await pdfText(rec.blob); return { kind: 'pdf', text: r.text, info: { pages: r.pages } }; }
     if (e === 'zip') { const z = await zipOf(rec.blob); const names = Object.keys(z.files).filter((n) => !z.files[n].dir); return { kind: 'zip', text: names.join('\n'), info: { entries: names.length } }; }
+    if (e === 'mp4' || e === 'webm') return { kind: 'video', text: '[video file, ' + rec.size + ' bytes — cannot be read as text]' };
     if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(e)) return { kind: 'image', text: '[binary image, ' + rec.size + ' bytes — cannot be read as text]' };
     return { kind: 'binary', text: '[binary file, ' + rec.size + ' bytes]' };
   }
 
+  function probeVideo(blob) {
+    return new Promise((res) => {
+      const v = document.createElement('video');
+      const url = URL.createObjectURL(blob);
+      const done = (o) => { URL.revokeObjectURL(url); v.removeAttribute('src'); v.load(); res(o); };
+      const t = setTimeout(() => done({ error: 'timed out reading video metadata' }), 8000);
+      v.preload = 'metadata'; v.muted = true;
+      v.onloadedmetadata = () => { clearTimeout(t); done({ duration: isFinite(v.duration) ? Math.round(v.duration * 10) / 10 : undefined, width: v.videoWidth, height: v.videoHeight }); };
+      v.onerror = () => { clearTimeout(t); done({ error: 'the browser could not decode this video' }); };
+      v.src = url;
+    });
+  }
   const words = (s) => (String(s).match(/\S+/g) || []).length;
 
   /* Verification: re-open the produced file the way a real app would and report what is inside. */
@@ -111,6 +124,9 @@
         if (!names.length) v.warnings.push('Archive is empty');
       } else if (e === 'png' || e === 'jpg' || e === 'jpeg' || e === 'webp' || e === 'gif') {
         if (typeof createImageBitmap === 'function') { const bm = await createImageBitmap(rec.blob); v.width = bm.width; v.height = bm.height; bm.close && bm.close(); }
+      } else if (e === 'mp4' || e === 'webm') {
+        const pv = await probeVideo(rec.blob);
+        if (pv.error) { v.ok = false; v.warnings.push('Video problem: ' + pv.error); } else { v.width = pv.width; v.height = pv.height; v.duration = pv.duration; if (!pv.width) v.warnings.push('Video has no picture track'); }
       } else if (e === 'svg') {
         const t = await rec.blob.text();
         const d = new DOMParser().parseFromString(t, 'image/svg+xml');

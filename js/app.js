@@ -16,30 +16,49 @@
     baseUrl: 'http://localhost:11434', model: '', temperature: 0.4, numCtx: 16384, numPredict: -1, maxSteps: 24,
     toolMode: 'auto', think: false, selfReview: true, agentMode: true, reviewModel: '', systemExtra: '', persona: 'auto',
     keepAlive: '30m', theme: 'dark', image: { backend: 'none', url: 'http://localhost:7860', model: '', key: '' },
+    memoryOn: true, memoryAgentWrite: true, webAccess: true, webProxy: false, subAgents: true, subMaxSteps: 10,
   };
   function loadSettings() {
     try {
       const j = JSON.parse(localStorage.getItem('os.settings') || '{}');
-      return { ...DEFAULTS, ...j, image: { ...DEFAULTS.image, ...(j.image || {}) } };
+      const o = { ...DEFAULTS, ...j, image: { ...DEFAULTS.image, ...(j.image || {}) } };
+      if (!String(o.baseUrl || '').trim()) o.baseUrl = DEFAULTS.baseUrl;
+      return o;
     } catch (e) { return JSON.parse(JSON.stringify(DEFAULTS)); }
   }
   let S = loadSettings();
   const saveSettings = () => { try { localStorage.setItem('os.settings', JSON.stringify(S)); } catch (e) {} };
   const client = new OS.ollama.Client(() => S);
 
-  const state = { chat: null, chats: [], busy: false, abort: null, models: [], conn: 'unknown', atts: [], files: [], open: new Set(['outputs', 'uploads']), preview: null, caps: {}, filter: '' };
+  const state = { chat: null, chats: [], busy: false, abort: null, models: [], conn: 'unknown', diag: null, pulls: new Map(), atts: [], files: [], open: new Set(['outputs', 'uploads']), preview: null, caps: {}, filter: '', chatFilter: '', mem: [], editingChat: null };
 
   /* ---------------- helpers ---------------- */
-  function toast(text, ms = 3600) {
+  function toast(text, ms = 3600, action) {
     const t = document.createElement('div');
     t.className = 'toast';
-    t.textContent = text;
+    const sp = document.createElement('span');
+    sp.textContent = text;
+    t.appendChild(sp);
+    if (action) { const b = document.createElement('button'); b.className = 'toastbtn'; b.textContent = action.label; b.onclick = () => { t.remove(); action.run(); }; t.appendChild(b); }
     $('#toasts').appendChild(t);
     setTimeout(() => t.remove(), ms);
   }
+  /* Catch stray errors so nothing fails silently — and keep a log the user can copy for support. */
+  const errLog = [];
+  let lastErrToast = 0;
+  function logErr(kind, e) {
+    const m = String((e && (e.stack || e.message)) || e || '').slice(0, 400);
+    if (/ResizeObserver|AbortError|Script error|The user aborted|Load failed|NetworkError when attempting/i.test(m)) return;
+    errLog.push({ t: new Date().toISOString(), kind, m });
+    if (errLog.length > 60) errLog.shift();
+    const now = Date.now();
+    if (now - lastErrToast > 10000) { lastErrToast = now; toast('Something hiccuped: ' + String((e && e.message) || e).slice(0, 90) + ' — Settings → Data → Copy diagnostics if it keeps happening.', 7000); }
+  }
+  addEventListener('error', (e) => logErr('error', e.error || e.message));
+  addEventListener('unhandledrejection', (e) => logErr('promise', e.reason));
   OS.ui = { icon: ic, toast };
 
-  const FT = { docx: ['doc', '#60a5fa', 'Word'], pdf: ['doc', '#f87171', 'PDF'], txt: ['doc', '#94a3b8', 'Text'], md: ['doc', '#94a3b8', 'Markdown'], html: ['code', '#fb923c', 'HTML'], xlsx: ['table', '#34d399', 'Excel'], csv: ['table', '#34d399', 'CSV'], pptx: ['slides', '#fb923c', 'PowerPoint'], zip: ['zip', '#a78bfa', 'ZIP'], png: ['image', '#f472b6', 'Image'], jpg: ['image', '#f472b6', 'Image'], jpeg: ['image', '#f472b6', 'Image'], webp: ['image', '#f472b6', 'Image'], gif: ['image', '#f472b6', 'Image'], svg: ['image', '#f472b6', 'SVG'] };
+  const FT = { docx: ['doc', '#60a5fa', 'Word'], pdf: ['doc', '#f87171', 'PDF'], txt: ['doc', '#94a3b8', 'Text'], md: ['doc', '#94a3b8', 'Markdown'], html: ['code', '#fb923c', 'HTML'], xlsx: ['table', '#34d399', 'Excel'], csv: ['table', '#34d399', 'CSV'], pptx: ['slides', '#fb923c', 'PowerPoint'], zip: ['zip', '#a78bfa', 'ZIP'], png: ['image', '#f472b6', 'Image'], jpg: ['image', '#f472b6', 'Image'], jpeg: ['image', '#f472b6', 'Image'], webp: ['image', '#f472b6', 'Image'], gif: ['image', '#f472b6', 'Image'], svg: ['image', '#f472b6', 'SVG'], mp4: ['video', '#f472b6', 'Video'], webm: ['video', '#f472b6', 'Video'], mp3: ['file', '#94a3b8', 'Audio'], wav: ['file', '#94a3b8', 'Audio'] };
   const ftype = (p) => FT[(p.split('.').pop() || '').toLowerCase()] || ['code', '#22d3ee', (p.split('.').pop() || 'file').toUpperCase()];
 
   function download(path) {
@@ -66,18 +85,33 @@
   const copyText = async (t) => { try { await navigator.clipboard.writeText(t); toast('Copied'); } catch (e) { toast('Copy failed'); } };
 
   /* ---------------- connection / models ---------------- */
+  const pillText = (d) => ({ origin: 'Allow this website', down: 'Ollama not found', mixed: 'Fix the URL', http: 'Check the URL', badurl: 'Fix the URL' })[d && d.kind] || 'Not connected';
   function setConn(kind, text) {
     state.conn = kind;
     const el = $('#connPill');
-    el.className = 'conn ' + (kind === 'ok' ? 'ok' : kind === 'bad' ? 'bad' : '');
+    el.className = 'conn ' + (kind === 'ok' ? 'ok' : kind === 'warn' ? 'warn' : kind === 'bad' ? 'bad' : '');
     $('span', el).textContent = text;
   }
-  async function refreshModels(quiet) {
+  const wizCtx = () => ({ diag: state.diag, env: OS.setup.env(), models: state.models.map((m) => m.name), pulls: state.pulls });
+  /* Re-render every visible setup wizard (hero + settings) — only touches the DOM when something changed. */
+  function renderWizards() {
+    const hosts = $$('.wizhost');
+    if (!hosts.length) return;
+    const html = OS.setup.wizardHTML(wizCtx());
+    hosts.forEach((h) => {
+      if (h._h === html) return;
+      const pn = $('#pullName', h), v = pn && pn.value, foc = pn && document.activeElement === pn;
+      h.innerHTML = html; h._h = html;
+      if (v) { const n = $('#pullName', h); if (n) { n.value = v; if (foc) n.focus(); } }
+    });
+  }
+  async function refreshModels() {
     try {
       const ms = await client.tags();
       state.models = ms;
       if (!S.model || !ms.find((m) => m.name === S.model)) { S.model = ms.length ? ms[0].name : ''; saveSettings(); }
-      setConn('ok', ms.length ? `Ollama · ${ms.length} model${ms.length > 1 ? 's' : ''}` : 'Ollama · no models pulled');
+      if (!state.diag || state.diag.kind !== 'ok') state.diag = { kind: 'ok', url: client.base() };
+      setConn('ok', ms.length ? `Ollama · ${ms.length} model${ms.length > 1 ? 's' : ''}` : 'Ollama · no models yet');
       renderModelSel();
       updateBadge();
       return true;
@@ -85,10 +119,89 @@
       state.models = [];
       setConn('bad', 'Ollama not reachable');
       renderModelSel();
-      if (!quiet) toast(e.message, 6000);
-      if (!state.chat || !state.chat.ui.length) renderThread();
+      if (!connBusy) checkConn();
       return false;
     }
+  }
+  /* The one place that works out whether (and why not) Ollama is reachable. Concurrent calls share one probe. */
+  let connBusy = null, watchT = 0;
+  function checkConn() {
+    if (state.busy) return Promise.resolve(state.conn === 'ok');
+    if (connBusy) return connBusy;
+    connBusy = (async () => {
+      const prev = state.conn;
+      let d;
+      try { d = await OS.setup.probe(S.baseUrl); } catch (e) { d = { kind: 'down', url: S.baseUrl }; }
+      state.diag = d;
+      if (d.switched) { S.baseUrl = d.url; saveSettings(); toast('Connected using ' + d.url); const f = $('input[data-s=baseUrl]'); if (f) f.value = d.url; }
+      if (d.kind === 'ok') await refreshModels();
+      else { state.models = []; setConn(d.kind === 'origin' ? 'warn' : 'bad', pillText(d)); renderModelSel(); updateBadge(); }
+      renderWizards();
+      if (prev !== state.conn) {
+        if (state.chat && !state.chat.ui.length) renderThread();
+        if (state.conn === 'ok' && prev !== 'unknown') toast('Connected to Ollama ✓');
+      }
+      manageWatch();
+      return d.kind === 'ok';
+    })().finally(() => { connBusy = null; });
+    return connBusy;
+  }
+  /* While disconnected, quietly re-check every few seconds so the page notices the moment you fix it. */
+  function manageWatch() {
+    if (watchT) return;
+    let n = 0;
+    // Disconnected: re-check every ~2.5s. Connected: quietly verify every ~15s so a closed Ollama is noticed.
+    watchT = setInterval(() => {
+      if (document.hidden || state.busy) return;
+      n++;
+      if (state.conn !== 'ok') checkConn();
+      else if (n % 6 === 0) refreshModels();
+    }, 2500);
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkConn(); });
+  addEventListener('focus', () => checkConn());
+
+  /* ---- model downloads ---- */
+  const fmtB = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(0) + ' MB' : Math.round(n / 1e3) + ' KB');
+  function updatePullUI(name) {
+    const rec = state.pulls.get(name);
+    $$('.pbar').filter((e) => e.dataset.pm === name).forEach((e) => { const i = $('i', e); if (i && rec) i.style.width = Math.max(3, rec.pct || 0) + '%'; });
+    $$('.ptxt').filter((e) => e.dataset.pt === name).forEach((e) => { if (rec) e.textContent = rec.text; });
+  }
+  async function pullModel(name) {
+    name = String(name || '').trim();
+    if (!name) return toast('Type a model name first');
+    if (state.pulls.has(name)) return;
+    if (state.conn !== 'ok') return toast('Connect to Ollama first (step 1–2).');
+    const ac = new AbortController();
+    const layers = {};
+    const rec = { pct: 0, text: 'Starting…', ac };
+    state.pulls.set(name, rec);
+    renderWizards(); rerenderSettingsBody();
+    try {
+      await client.pull(name, (p) => {
+        if (p.digest && p.total) layers[p.digest] = { t: p.total, c: p.completed || 0 };
+        const L = Object.values(layers), tot = L.reduce((a, x) => a + x.t, 0), done = L.reduce((a, x) => a + x.c, 0);
+        if (tot) { rec.pct = Math.min(99, Math.round((done / tot) * 100)); rec.text = `Downloading ${fmtB(done)} of ${fmtB(tot)} · ${rec.pct}%`; }
+        else rec.text = /manifest/.test(p.status || '') ? 'Preparing…' : /verif/.test(p.status || '') ? 'Verifying…' : /writing/.test(p.status || '') ? 'Finishing…' : p.status || '…';
+        updatePullUI(name);
+      }, ac.signal);
+      toast(name + ' is ready ✓', 5000);
+    } catch (e) {
+      if (e && e.name === 'AbortError') toast('Download cancelled');
+      else toast(/not found|does not exist|manifest/i.test(String(e.message)) ? `"${name}" wasn't found in the Ollama library. Check the spelling at ollama.com.` : 'Download failed: ' + OS.ollama.friendly(e, name), 8000);
+    } finally {
+      state.pulls.delete(name);
+      await refreshModels();
+      if (!S.model && state.models.length) { S.model = state.models[0].name; saveSettings(); }
+      renderWizards(); rerenderSettingsBody();
+      if (state.chat && !state.chat.ui.length) renderThread();
+    }
+  }
+  async function deleteModel(name) {
+    if (!confirm(`Delete the model "${name}" from this computer? You can download it again later.`)) return;
+    try { await client.del(name); toast('Deleted ' + name); } catch (e) { toast('Could not delete: ' + e.message, 6000); }
+    await refreshModels(); renderWizards(); rerenderSettingsBody();
   }
   function renderModelSel() {
     const sel = $('#modelSel');
@@ -123,25 +236,77 @@
     renderAll();
     closeSide();
   }
+  /* Quiet save (used by autosave during long runs): no sidebar re-render. */
+  async function saveNow() {
+    const c = state.chat;
+    if (!c || !c.ui.length) return true;
+    try { await OS.store.saveChat(JSON.parse(JSON.stringify(c))); return true; } catch (e) { logErr('save', e); return false; }
+  }
   async function persist() {
     const c = state.chat;
-    if (!c.ui.length) return;
-    try { await OS.store.saveChat(JSON.parse(JSON.stringify(c))); } catch (e) { console.warn('save chat failed', e); }
-    state.chats = await OS.store.chats();
+    if (!c || !c.ui.length) return;
+    const ok = await saveNow();
+    if (!ok) toast('Could not save this chat to your browser storage (full or blocked?). Export a backup in Settings → Data.', 9000);
+    try { state.chats = await OS.store.chats(); } catch (e) {}
     renderSidebar();
-    localStorage.setItem('os.last', c.id);
+    try { localStorage.setItem('os.last', c.id); } catch (e) {}
+    try { if (!localStorage.getItem('os.persist')) OS.store.persist().then((g) => { try { localStorage.setItem('os.persist', g ? '1' : '0'); } catch (e) {} }); } catch (e) {}
+  }
+  function chatMatches(c, q) {
+    if (!q) return true;
+    q = q.toLowerCase();
+    if (String(c.title).toLowerCase().includes(q)) return true;
+    return (c.ui || []).some((m) => (m.text && String(m.text).toLowerCase().includes(q)) || (m.blocks && m.blocks.some((b) => b.type === 'text' && String(b.text).toLowerCase().includes(q))));
   }
   function renderSidebar() {
     const list = $('#chatList');
-    list.innerHTML = state.chats.length
-      ? state.chats.map((c) => `<div class="citem${state.chat && c.id === state.chat.id ? ' on' : ''}" data-action="open-chat" data-id="${c.id}"><span>${esc(c.title)}</span><button class="del" data-action="del-chat" data-id="${c.id}" title="Delete">${ic('trash')}</button></div>`).join('')
-      : '<div class="muted" style="padding:10px;font-size:13px">No chats yet</div>';
+    const q = state.chatFilter.trim();
+    const items = state.chats.filter((c) => chatMatches(c, q));
+    list.innerHTML = items.length
+      ? items.map((c) => {
+        const on = state.chat && c.id === state.chat.id ? ' on' : '';
+        if (state.editingChat === c.id) return `<div class="citem editing${on}"><input class="ren" data-id="${c.id}" value="${esc(c.title)}" maxlength="80" aria-label="Chat title"></div>`;
+        return `<div class="citem${on}" data-action="open-chat" data-id="${c.id}"><span>${esc(c.title)}</span><button class="del" data-action="rename-chat" data-id="${c.id}" title="Rename">${ic('pencil')}</button><button class="del" data-action="del-chat" data-id="${c.id}" title="Delete">${ic('trash')}</button></div>`;
+      }).join('')
+      : `<div class="muted" style="padding:10px;font-size:13px">${q ? 'No chats match “' + esc(q) + '”' : 'No chats yet'}</div>`;
     $('#chatTitle').textContent = state.chat ? state.chat.title : 'New chat';
+    $('#clearChats').hidden = !state.chats.length;
+    const inp = $('.ren', list);
+    if (inp) { inp.focus(); inp.select(); }
+  }
+  async function commitRename(id, value) {
+    state.editingChat = null;
+    const v = String(value || '').trim();
+    if (v) {
+      await OS.store.renameChat(id, v);
+      if (state.chat && state.chat.id === id) { state.chat.title = v; state.chat.renamed = true; }
+    }
+    state.chats = await OS.store.chats();
+    renderSidebar();
+  }
+  async function deleteChat(id) {
+    if (state.busy && state.chat && state.chat.id === id) return toast('Stop the current run first.');
+    const copy = await OS.store.getChat(id);
+    await OS.store.deleteChat(id);
+    state.chats = await OS.store.chats();
+    if (state.chat && state.chat.id === id) newChat(); else renderSidebar();
+    if (copy) toast('Chat deleted', 9000, { label: 'Undo', run: async () => { await OS.store.saveChat(copy); state.chats = await OS.store.chats(); renderSidebar(); } });
+  }
+  async function clearAllChats() {
+    if (state.busy) return toast('Stop the current run first.');
+    const all = await OS.store.chats();
+    if (!all.length) return toast('There are no saved chats.');
+    if (!confirm(`Delete all ${all.length} chat${all.length > 1 ? 's' : ''}? Your files and memory are not touched.`)) return;
+    await OS.store.clearChats();
+    state.chats = [];
+    try { localStorage.removeItem('os.last'); } catch (e) {}
+    newChat();
+    toast(`Deleted ${all.length} chat${all.length > 1 ? 's' : ''}`, 12000, { label: 'Undo', run: async () => { await OS.store.putChatsRaw(all); state.chats = await OS.store.chats(); renderSidebar(); } });
   }
 
   /* ---------------- rendering the thread ---------------- */
   const PH = [['understand', 'Understand'], ['plan', 'Plan'], ['execute', 'Execute'], ['inspect', 'Inspect'], ['improve', 'Improve'], ['deliver', 'Deliver']];
-  const TOOL_LABEL = { update_plan: ['list', 'Plan'], create_document: ['doc', 'Create document'], create_spreadsheet: ['table', 'Create spreadsheet'], create_presentation: ['slides', 'Create presentation'], create_archive: ['zip', 'Create archive'], create_code_project: ['code', 'Create code project'], create_image: ['image', 'Create image'], create_chart: ['image', 'Create chart'], write_file: ['file', 'Write file'], read_file: ['eye', 'Read file'], edit_file: ['pencil', 'Edit file'], inspect_file: ['search', 'Inspect file'], organize_files: ['folder', 'Organize files'], search_files: ['search', 'Search files'], convert_file: ['refresh', 'Convert file'], run_javascript: ['code', 'Run JavaScript'], run_python: ['code', 'Run Python'], deliver: ['check', 'Deliver'] };
+  const TOOL_LABEL = { update_plan: ['list', 'Plan'], create_document: ['doc', 'Create document'], create_spreadsheet: ['table', 'Create spreadsheet'], create_presentation: ['slides', 'Create presentation'], create_archive: ['zip', 'Create archive'], create_code_project: ['code', 'Create code project'], create_image: ['image', 'Create image'], create_chart: ['image', 'Create chart'], write_file: ['file', 'Write file'], read_file: ['eye', 'Read file'], edit_file: ['pencil', 'Edit file'], inspect_file: ['search', 'Inspect file'], organize_files: ['folder', 'Organize files'], search_files: ['search', 'Search files'], convert_file: ['refresh', 'Convert file'], run_javascript: ['code', 'Run JavaScript'], run_python: ['code', 'Run Python'], deliver: ['check', 'Deliver'], create_video: ['video', 'Create video'], create_website: ['site', 'Create website'], web_fetch: ['globe', 'Read web page'], web_search: ['globe', 'Search the web'], memory_save: ['brain', 'Save to memory'], memory_search: ['brain', 'Search memory'], memory_forget: ['brain', 'Forget'], delegate: ['users', 'Sub-agent'] };
 
   function cleanText(t) {
     return String(t || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, '').trim();
@@ -152,17 +317,18 @@
     { i: 'table', t: 'Financial model', p: 'Create an Excel financial model for a SaaS company with an Assumptions sheet, a 36-month revenue and cost build using live formulas, a Summary sheet with key metrics (MRR, churn, CAC payback, burn, runway) and a chart image of MRR growth.' },
     { i: 'code', t: 'Website as a ZIP', p: 'Build a modern, responsive, single-page landing website for a coffee roastery (HTML, CSS, JavaScript, no frameworks) with a hero, menu, story, testimonials and a contact form. Package it as a ZIP and let me preview it.' },
     { i: 'image', t: 'Brand kit', p: 'Design a brand kit for a fintech app called "Northwind": SVG logo (icon + wordmark, light and dark), a colour palette, and a 4-page PDF brand guideline. Provide everything in one ZIP.' },
+    { i: 'video', t: 'Promo video', p: 'Make a 30-second 1080p promo video (MP4) for a specialty coffee roastery: an opening title, three benefit scenes with short bullets, a chart or graphic, and a closing call-to-action. Use a warm sunset theme.' },
+    { i: 'globe', t: 'Researched brief', p: 'Research the current state of solid-state batteries using web search, then write a 3-page PDF briefing with key players, timelines and risks. Cite your sources with URLs at the end.' },
     { i: 'doc', t: 'Data analysis report', p: 'Use Python to generate a realistic sample sales dataset (24 months, 5 regions), analyse it with pandas, create 3 charts, and write a PDF report with findings and recommendations. Also save the dataset as CSV.' },
   ];
 
   function heroHTML() {
-    const bad = state.conn === 'bad';
+    const needSetup = state.conn === 'bad' || state.conn === 'warn' || (state.conn === 'ok' && !state.models.length);
     return `<div class="hero">
       <div class="logo"><svg viewBox="0 0 24 24"><use href="#i-sparkle"/></svg></div>
       <h1>What shall we <em>create</em>?</h1>
-      <p>An autonomous agent on your own Ollama models. It plans, builds real files — Word, PDF, Excel, PowerPoint, code, images, ZIPs — checks its work, and hands them over.</p>
-      ${bad ? `<div class="setup"><div><b>Connect Ollama to get started</b><span class="muted">Ollama isn't reachable from this page yet — it needs to allow this website's origin.</span></div><button class="btn primary sm" data-action="open-settings" data-tab="connection">Set up</button></div>` : ''}
-      <div class="cards">${SUGGEST.map((s, i) => `<div class="card" data-action="suggest" data-i="${i}"><div class="ci">${ic(s.i)}</div><b>${s.t}</b><span>${esc(s.p.slice(0, 96))}…</span></div>`).join('')}</div>
+      <p>An autonomous agent on your own Ollama models. It plans, builds real files — Word, PDF, Excel, PowerPoint, websites, video, code, images, ZIPs — checks its work, and hands them over.</p>
+      ${needSetup ? '<div class="wizhost heroWiz"></div>' : `<div class="cards">${SUGGEST.map((s, i) => `<div class="card" data-action="suggest" data-i="${i}"><div class="ci">${ic(s.i)}</div><b>${s.t}</b><span>${esc(s.p.slice(0, 96))}…</span></div>`).join('')}</div>`}
     </div>`;
   }
 
@@ -230,7 +396,7 @@
       if (b.type === 'plan') { h += planHTML(b); continue; }
       flush();
       if (b.type === 'text') { const t = cleanText(b.text); if (t) h += `<div class="md">${OS.md.toHTML(t)}</div>`; }
-      else if (b.type === 'thinking' && b.text.trim()) h += `<details class="think"${running && b === m.blocks[m.blocks.length - 1] ? ' open' : ''}><summary>Thinking</summary><div>${esc(b.text)}</div></details>`;
+      else if (b.type === 'thinking' && b.text.trim()) { const bi = m.blocks.indexOf(b), open = b.open !== undefined ? b.open : running && b === m.blocks[m.blocks.length - 1]; h += `<details class="think" data-bi="${bi}"${open ? ' open' : ''}><summary>Thinking</summary><div>${esc(b.text)}</div></details>`; }
     }
     flush();
     if (running && !m.blocks.length) h += '<div class="muted" style="display:flex;gap:10px;align-items:center"><span class="spin"></span> Thinking…</div>';
@@ -239,7 +405,7 @@
       const files = [...m.files].sort((a, b) => order.indexOf(b) - order.indexOf(a));
       h += `<div class="deliv"><h4>${ic('check')} ${m.done ? 'Deliverables' : 'Files created'}</h4>${m.deliver && m.deliver.summary ? `<p>${esc(m.deliver.summary)}</p>` : ''}<div class="files">${files.map((p) => fileCard(p, m.fileMeta && m.fileMeta[p])).join('')}</div></div>`;
     } else if (m.deliver && m.deliver.summary) h += `<div class="md"><p>${esc(m.deliver.summary)}</p></div>`;
-    if (m.error) h += `<div class="errbox"><div><b>Something went wrong</b><br>${esc(m.error)}</div>${m.errKind === 'NetError' ? `<button class="btn sm primary" data-action="open-settings" data-tab="connection">Fix connection</button>` : ''}</div>`;
+    if (m.error) h += `<div class="errbox"><div><b>Something went wrong</b><br>${esc(m.error)}</div>${m.errKind === 'NetError' ? `<button class="btn sm primary" data-action="open-settings" data-tab="connection">Fix connection</button>` : /isn't installed on this Ollama|out of memory|more memory/i.test(m.error) ? `<button class="btn sm primary" data-action="open-settings" data-tab="model">Open models</button>` : ''}</div>`;
     if (m.stopped) h += '<div class="muted" style="font-size:13px">Stopped.</div>';
     if (m.done) h += `<div class="mactions"><button class="iconbtn" data-action="copy-msg" title="Copy">${ic('copy')}</button><button class="iconbtn" data-action="retry" title="Regenerate">${ic('refresh')}</button>${m.tokens ? `<span class="usage">${m.tokens.toLocaleString()} tokens</span>` : ''}</div>`;
     return h;
@@ -257,7 +423,7 @@
   function renderThread() {
     const t = $('#thread');
     const c = state.chat;
-    if (!c || !c.ui.length) { t.innerHTML = heroHTML(); return; }
+    if (!c || !c.ui.length) { t.innerHTML = heroHTML(); renderWizards(); return; }
     t.innerHTML = c.ui.map((m, i) => msgHTML(m, i, state.busy && i === c.ui.length - 1)).join('');
     t.scrollTop = t.scrollHeight;
   }
@@ -330,13 +496,30 @@
     btn.disabled = false;
     if (!b) $('#statusLine').textContent = '';
   }
+  async function slash(t) {
+    const m = t.match(/^\/(\w+)\s*([\s\S]*)$/);
+    if (!m) return false;
+    const cmd = m[1].toLowerCase(), arg = m[2].trim();
+    if (cmd === 'remember') { if (!arg) toast('Usage: /remember <something to keep>'); else { await OS.memory.add(arg, { source: 'user' }); await refreshMem(); toast('Remembered ✓'); } return true; }
+    if (cmd === 'forget') { if (!arg) openSettings('memory'); else { const gone = await OS.memory.forget({ query: arg }); await refreshMem(); toast(gone.length ? `Forgot ${gone.length} note${gone.length > 1 ? 's' : ''}` : 'No matching note found'); } return true; }
+    if (cmd === 'memory') { openSettings('memory'); return true; }
+    if (cmd === 'new') { newChat(); return true; }
+    if (cmd === 'settings') { openSettings('connection'); return true; }
+    return false;
+  }
   async function send(text, opts = {}) {
-    if (state.busy) return;
+    if (state.busy) return false;
     text = (text || '').trim();
+    if (!opts.atts && !opts.agentText && text.startsWith('/') && (await slash(text))) return true;
+    if (!text && !(opts.atts ? opts.atts.length : state.atts.length)) return false;
+    // Pre-flight: never start a run we already know will fail, and never lose the user's text/attachments if so.
+    if (state.conn !== 'ok') {
+      toast('Checking the Ollama connection…', 1800);
+      if (!(await checkConn())) { toast("Ollama isn't connected yet — follow the steps in Settings → Connection.", 6500); openSettings('connection'); return false; }
+    }
+    if (!S.model) { toast(state.models.length ? 'Choose a model first' : 'Download a model first (Settings → Connection, step 3)', 5000); openSettings('connection'); return false; }
     const atts = opts.atts || state.atts.splice(0);
     renderAtts();
-    if (!text && !atts.length) return;
-    if (!S.model) { toast('Choose a model first'); openSettings('connection'); return; }
     const chat = state.chat;
     let agentText = opts.agentText || text || 'Please look at the attached files.';
     if (!opts.agentText && atts.length) agentText += `\n\n[Attached files saved in the workspace: ${atts.map((a) => a.path).join(', ')} — use read_file / inspect_file to read them]`;
@@ -351,14 +534,18 @@
     setBusy(true);
     state.abort = new AbortController();
     let aborted = false;
+    const autosave = setInterval(() => { if (state.chat === chat) saveNow(); }, 4000);
     try {
       await OS.agent.run({ chat, text: agentText, images, settings: S, signal: state.abort.signal, emit: (ev) => handle(msg, chat, ev), client });
     } catch (e) {
       if (e && e.name === 'AbortError') { aborted = true; msg.stopped = true; }
-      else { msg.error = e && e.message ? e.message : String(e); msg.errKind = e && e.name; }
+      else { msg.error = OS.ollama.friendly(e, S.model); msg.errKind = e && e.name; if (msg.errKind === 'NetError') { state.conn = 'bad'; checkConn(); } }
     } finally {
+      clearInterval(autosave);
       const lastM = chat.messages[chat.messages.length - 1];
       if (lastM && lastM.role === 'assistant' && lastM.tool_calls && (aborted || msg.error)) chat.messages.pop();
+      // The request failed before the model produced anything: don't leave a dangling user turn in the model's history.
+      if (msg.error && chat.messages.length === userUi.mi + 1) chat.messages.length = userUi.mi;
       msg.done = true;
       msg._newText = false;
       setBusy(false);
@@ -366,6 +553,7 @@
       await persist();
       refreshWs();
     }
+    return true;
   }
   function retry() {
     if (state.busy) return;
@@ -467,14 +655,12 @@
   }
 
   /* ---------------- settings modal ---------------- */
-  const ORIGIN = location.origin && location.origin !== 'null' ? location.origin : 'https://YOUR-NAME.github.io';
-  const cmdBlock = (t) => `<div class="cmd"><code>${esc(t)}</code><button data-copy="${esc(t)}" title="Copy">${ic('copy')}</button></div>`;
   let settingsTab = 'connection';
   function openSettings(tab) {
     if (tab) settingsTab = tab;
-    const m = $('#modal');
-    m.hidden = false;
+    $('#modal').hidden = false;
     renderSettings();
+    if (settingsTab === 'connection') checkConn();
   }
   function closeModal() { $('#modal').hidden = true; }
   const getPath = (k) => k.split('.').reduce((o, p) => (o ? o[p] : undefined), S);
@@ -483,51 +669,87 @@
   const inp = (key, label, type = 'text', extra = '', hint = '') => `<div class="field"><label>${label}</label><input type="${type}" data-s="${key}" value="${esc(getPath(key) ?? '')}" ${extra}>${hint ? `<small>${hint}</small>` : ''}</div>`;
   const modelOptions = (sel, blank) => (blank ? `<option value="">${blank}</option>` : '') + state.models.map((x) => `<option value="${esc(x.name)}"${x.name === sel ? ' selected' : ''}>${esc(x.name)} · ${(x.size / 1e9).toFixed(1)} GB</option>`).join('');
 
+  function installedHTML() {
+    if (!state.models.length) return `<p class="muted" style="margin:4px 0;font-size:13px">${state.conn === 'ok' ? 'No models downloaded yet.' : 'Connect to Ollama first (Connection tab).'}</p>`;
+    return `<div class="mlist">${state.models.map((m) => `<div class="mrow"><div class="minfo"><b>${esc(m.name)}</b><small>${fmtB(m.size || 0)}${m.name === S.model ? ' · in use' : ''}</small></div><div class="mact">${m.name === S.model ? `<span class="pill ok">${ic('check')} In use</span>` : `<button class="btn ghost sm" data-action="use-model" data-model="${esc(m.name)}">Use</button>`}<button class="iconbtn" data-action="del-model" data-model="${esc(m.name)}" title="Delete model">${ic('trash')}</button></div></div>`).join('')}</div>`;
+  }
   function tabBody(t) {
     if (t === 'connection') {
-      const mixed = OS.ollama.isMixedContent(S.baseUrl);
       return `
-      ${inp('baseUrl', 'Ollama URL', 'url', 'placeholder="http://localhost:11434" autocapitalize="off" spellcheck="false"', 'Where your Ollama server lives. Everything runs in your browser and talks straight to this address.')}
-      ${mixed ? `<div class="note" style="border-color:rgba(251,191,36,.4)"><b>Heads up:</b> this site is served over HTTPS, so browsers block plain <code>http://</code> addresses other than localhost. Use an HTTPS tunnel URL (see “Using it on your phone”).</div>` : ''}
+      <div class="wizhost"></div>
+      <details class="more"${state.diag && state.diag.kind !== 'ok' && state.diag.kind !== 'down' && state.diag.kind !== 'origin' ? ' open' : ''}><summary>Advanced: Ollama address</summary>
+        ${inp('baseUrl', 'Ollama URL', 'url', 'placeholder="http://localhost:11434" autocapitalize="off" spellcheck="false"', 'Leave this alone if Ollama runs on this computer. Use an https tunnel address for a phone or another computer.')}
+        <div class="inline"><button class="btn ghost sm" data-action="reset-url">Use default (localhost)</button></div>
+      </details>
       <div class="inline"><button class="btn primary sm" data-action="test-conn">Test connection</button><span id="connStatus" class="statusline"></span></div>
-      <div class="field"><label>Model</label><select data-s="model" id="setModel">${modelOptions(S.model) || '<option value="">(none found)</option>'}</select><small id="capsLine" class="muted"></small></div>
-      <div class="note"><b>Allow this website to talk to Ollama.</b> Browsers only let a page call Ollama if Ollama lists the page's origin. Your origin is <b>${esc(ORIGIN)}</b>. Set it once, then restart Ollama:</div>
-      <div class="cmdlabel">Quick test (terminal)</div>${cmdBlock(`OLLAMA_ORIGINS="${ORIGIN}" ollama serve`)}
-      <div class="cmdlabel">macOS (Ollama app)</div>${cmdBlock(`launchctl setenv OLLAMA_ORIGINS "${ORIGIN}"`)}
-      <div class="cmdlabel">Linux (systemd) — add under [Service] via <code>sudo systemctl edit ollama</code></div>${cmdBlock(`Environment="OLLAMA_ORIGINS=${ORIGIN}"`)}
-      <div class="cmdlabel">Windows (PowerShell, then restart Ollama)</div>${cmdBlock(`setx OLLAMA_ORIGINS "${ORIGIN}"`)}
-      <div class="note"><b>Using it on your phone.</b> A phone can't reach <code>localhost</code> on your computer, and an HTTPS page can't call a plain <code>http://192.168…</code> address. Expose Ollama through an HTTPS tunnel (for example Tailscale Funnel or a Cloudflare Tunnel), paste that https URL above, and add the same origin to <code>OLLAMA_ORIGINS</code>.</div>`;
+      <div class="field"><label>Model</label><select data-s="model" id="setModel">${modelOptions(S.model) || '<option value="">(none yet)</option>'}</select><small id="capsLine" class="muted"></small></div>`;
     }
     if (t === 'model') return `
+      <div class="field"><label>Installed models</label>${installedHTML()}</div>
+      <div class="field"><label>Download a model</label>${state.conn === 'ok' ? OS.setup.modelPicker(state.models.map((m) => m.name), state.pulls) : '<p class="muted" style="margin:4px 0;font-size:13px">Connect to Ollama first (Connection tab).</p>'}</div>
+      <hr class="sep">
       <div class="row2">${inp('temperature', 'Temperature', 'number', 'step="0.05" min="0" max="2"', 'Lower = more precise and consistent (0.2–0.5 recommended for files).')}
-      <div class="field"><label>Context window (tokens)</label><select data-s="numCtx">${[4096, 8192, 16384, 32768, 65536, 131072].map((n) => `<option value="${n}"${+S.numCtx === n ? ' selected' : ''}>${n.toLocaleString()}</option>`).join('')}</select><small>Bigger lets the agent hold more files in mind but uses more RAM.</small></div></div>
+      <div class="field"><label>Context window (tokens)</label><select data-s="numCtx">${[4096, 8192, 16384, 32768, 65536, 131072].map((n) => `<option value="${n}"${+S.numCtx === n ? ' selected' : ''}>${n.toLocaleString()}</option>`).join('')}</select><small>Bigger lets the agent hold more files in mind but uses more RAM. If a model fails to load, lower this.</small></div></div>
       <div class="row2">${inp('maxSteps', 'Max agent steps per request', 'number', 'min="1" max="80"')}${inp('numPredict', 'Max tokens per reply (-1 = unlimited)', 'number')}</div>
       <div class="row2"><div class="field"><label>Tool calling</label><select data-s="toolMode"><option value="auto"${S.toolMode === 'auto' ? ' selected' : ''}>Auto (native, falls back to text)</option><option value="native"${S.toolMode === 'native' ? ' selected' : ''}>Native only</option><option value="prompt"${S.toolMode === 'prompt' ? ' selected' : ''}>Text mode (works with any model)</option></select><small>Text mode teaches the model a &lt;tool_call&gt; format, so models without native tool support still work.</small></div>${inp('keepAlive', 'Keep model loaded', 'text', '', 'e.g. 30m, 1h, -1')}</div>
       ${sw('think', 'Show reasoning', 'For thinking-capable models: stream their reasoning in a collapsible block.')}
-      <div class="note"><b>Choosing a model.</b> Any model you've pulled with <code>ollama pull</code> works. Models tagged <b>tools</b> on ollama.com use native tool calling; others run in text mode automatically. Bigger models (14B+) produce noticeably better documents, spreadsheets and code. What a model will or won't do is decided by the model itself — this app adds no filters on top.</div>`;
+      <div class="note"><b>Choosing a model.</b> Pick one tagged <b>tools</b> on ollama.com for the best file-building results. Bigger models produce noticeably better documents, spreadsheets and code. What a model will or won't do is decided by the model itself — this app adds no filters on top.</div>`;
     if (t === 'agent') return `
       <div class="field"><label>Default mode</label><select data-s="persona">${Object.entries(OS.agent.PERSONAS).map(([k, v]) => `<option value="${k}"${S.persona === k ? ' selected' : ''}>${v.name}</option>`).join('')}</select><small>Tunes the agent's focus: Writer, Analyst, Developer or Designer.</small></div>
       ${sw('agentMode', 'Agent tools', 'Let the model call tools to create, inspect and edit real files. Turn off for plain chat.')}
       ${sw('selfReview', 'Self-review pass', 'After building, a second pass re-opens every file against your request and fixes problems.')}
+      ${sw('subAgents', 'Sub-agents (outsourcing)', 'The lead agent can hand self-contained jobs to specialist workers (researcher, coder, writer, designer, analyst, reviewer) — even on a different installed model.')}
+      ${inp('subMaxSteps', 'Max steps per sub-agent', 'number', 'min="3" max="30"')}
+      ${sw('webAccess', 'Web tools', 'Allow web_search and web_fetch. CORS-friendly sources (Wikipedia, APIs, GitHub raw) work directly.')}
+      ${sw('webProxy', 'Read any web page (via public CORS proxy)', 'Most sites block direct reads from a browser. Turning this on routes the URLs the agent fetches through a third-party proxy (corsproxy.io / allorigins.win) and enables full web search. Off by default; only the URLs are shared, not your files.')}
       <div class="field"><label>Reviewer model (optional)</label><select data-s="reviewModel">${modelOptions(S.reviewModel, 'Same as main model')}</select><small>Use a larger model here to double-check the work of a faster one.</small></div>
       <div class="field"><label>Your standing instructions</label><textarea data-s="systemExtra" placeholder="e.g. Always write in a direct, no-fluff style. Use USD. My company is …">${esc(S.systemExtra)}</textarea><small>Added to the system prompt on every request. This is where you set tone, defaults and house rules.</small></div>
       <details><summary class="muted" style="cursor:pointer;font-size:13px">View the built-in agent prompt</summary><pre class="code wrap" style="background:var(--bg2);border-radius:12px;margin-top:8px;max-height:260px">${esc(OS.agent.BASE_PROMPT)}</pre></details>`;
+    if (t === 'memory') return `
+      ${sw('memoryOn', 'Use memory', 'Your notes are shown to the AI in every chat, so it knows your preferences and context without being told again.')}
+      ${sw('memoryAgentWrite', 'Let the AI save notes itself', 'When you say “remember…” or state a lasting preference, the AI may add a note. You can always edit or delete notes here.')}
+      <div class="field"><label>Add a note</label><div class="inline" style="align-items:flex-start"><textarea id="memNew" rows="2" placeholder="e.g. I run a freight brokerage in Chicago. Use USD and plain, direct language." style="flex:1;min-width:220px;min-height:64px"></textarea><button class="btn primary sm" data-action="mem-add">Add note</button></div><small>Shortcut: in any chat type <code>/remember …</code> to save instantly, or <code>/forget …</code> to remove a note.</small></div>
+      <div class="field"><label>Saved notes <span id="memTotal" class="muted"></span></label><div class="chatsearch inmodal"><svg class="ic"><use href="#i-search"/></svg><input id="memSearch" placeholder="Search notes" autocomplete="off"></div><div id="memList" class="memlist"></div></div>
+      <div class="inline"><button class="btn ghost sm" data-action="mem-export">${ic('download')}Export notes</button><button class="btn danger sm" data-action="mem-clear">Delete all notes</button></div>
+      <div class="note">Notes live only in this browser. They are included in backups (Settings → Data).</div>`;
     if (t === 'images') return `
       <div class="note">The agent always can make <b>SVG graphics</b> and <b>charts</b>. To also generate AI images, connect an image backend.</div>
       <div class="field"><label>Image backend</label><select data-s="image.backend"><option value="none"${S.image.backend === 'none' ? ' selected' : ''}>None</option><option value="openai"${S.image.backend === 'openai' ? ' selected' : ''}>OpenAI-compatible (/v1/images/generations)</option><option value="a1111"${S.image.backend === 'a1111' ? ' selected' : ''}>Automatic1111 / Forge (/sdapi/v1/txt2img)</option></select><small>The backend must also allow this site's origin (CORS). Ollama's own image-generation support, where available, uses the OpenAI-compatible endpoint.</small></div>
       ${inp('image.url', 'Backend URL', 'url', 'autocapitalize="off"')}
       <div class="row2">${inp('image.model', 'Model name (OpenAI-compatible)', 'text')}${inp('image.key', 'API key (optional)', 'password', 'autocomplete="off"')}</div>`;
     return `
+      <div class="field"><label>Storage</label><div id="storageInfo" class="note">Checking…</div><div class="inline"><button class="btn ghost sm" data-action="persist-storage">Keep my data permanently</button></div></div>
       <div class="field"><label>Appearance</label><select data-s="theme"><option value="dark"${S.theme === 'dark' ? ' selected' : ''}>Dark</option><option value="light"${S.theme === 'light' ? ' selected' : ''}>Light</option></select></div>
-      <div class="inline"><button class="btn ghost sm" data-action="export-ws">${ic('download')}Export workspace (ZIP)</button><button class="btn ghost sm" data-action="import-ws">${ic('upload')}Import ZIP into workspace</button><button class="btn ghost sm" data-action="export-chats">${ic('download')}Export chats (JSON)</button></div>
-      <div class="inline"><button class="btn danger sm" data-action="clear-ws">Clear workspace files</button><button class="btn danger sm" data-action="clear-chats">Delete all chats</button><button class="btn danger sm" data-action="reset-settings">Reset settings</button></div>
-      <div class="note">Everything is stored locally in your browser (IndexedDB + localStorage). Nothing is sent anywhere except to the Ollama and image servers you configure. Clearing browser data erases it — export a ZIP first.</div>
-      <input type="file" id="importZip" accept=".zip" hidden>`;
+      <div class="field"><label>Backup &amp; restore</label><div class="inline"><button class="btn primary sm" data-action="backup">${ic('download')}Download full backup</button><button class="btn ghost sm" data-action="restore">${ic('upload')}Restore from backup</button></div><small>One ZIP with your chats, memory notes, files and settings (API keys are left out).</small></div>
+      <div class="field"><label>Chats</label><div class="inline"><button class="btn ghost sm" data-action="export-chats">${ic('download')}Export chats (JSON)</button><button class="btn ghost sm" data-action="import-chats">${ic('upload')}Import chats (JSON)</button><button class="btn danger sm" data-action="clear-chats">Delete all chats</button></div></div>
+      <div class="field"><label>Workspace files</label><div class="inline"><button class="btn ghost sm" data-action="export-ws">${ic('download')}Export files (ZIP)</button><button class="btn ghost sm" data-action="import-ws">${ic('upload')}Import ZIP into workspace</button><button class="btn danger sm" data-action="clear-ws">Delete all files</button></div></div>
+      <div class="field"><label>Reset</label><div class="inline"><button class="btn danger sm" data-action="reset-settings">Reset settings</button><button class="btn danger sm" data-action="erase-all">Erase everything on this device</button></div></div>
+      <div class="field"><label>Troubleshooting</label><div class="inline"><button class="btn ghost sm" data-action="copy-diag">${ic('copy')}Copy diagnostics</button><button class="btn ghost sm" data-action="reset-cache">${ic('refresh')}Reset app cache &amp; reload</button></div><small>If something looks broken after an update, “Reset app cache” fixes stale files. Your data is not touched.</small></div>
+      <div class="note">Everything is stored locally in your browser (IndexedDB + localStorage). Nothing is sent anywhere except to the Ollama and image servers you configure${S.webProxy ? ' (and the web proxy you enabled)' : ''}. Clearing browser data erases it — download a backup first.</div>
+      <input type="file" id="importZip" accept=".zip" hidden><input type="file" id="importBackup" accept=".zip" hidden><input type="file" id="importChats" accept=".json,application/json" hidden>`;
+  }
+  const TABS = [['connection', 'Connection'], ['model', 'Models'], ['agent', 'Agent'], ['memory', 'Memory'], ['images', 'Images'], ['general', 'Data']];
+  function afterTab() {
+    if (settingsTab === 'connection') { showCaps(); renderWizards(); }
+    if (settingsTab === 'model') renderWizards();
+    if (settingsTab === 'memory') refreshMem().then(renderMemList);
+    if (settingsTab === 'general') refreshStorageInfo();
   }
   function renderSettings() {
-    const tabs = [['connection', 'Connection'], ['model', 'Model'], ['agent', 'Agent'], ['images', 'Images'], ['general', 'General']];
-    $('#modal').innerHTML = `<div class="dialog" role="dialog" aria-label="Settings"><div class="dhead"><h3>Settings</h3><button class="iconbtn" data-action="close-modal">${ic('x')}</button></div><div class="dtabs">${tabs.map(([k, l]) => `<button class="dtab${k === settingsTab ? ' on' : ''}" data-action="stab" data-t="${k}">${l}</button>`).join('')}</div><div class="dbody">${tabBody(settingsTab)}</div></div>`;
-    if (settingsTab === 'connection') showCaps();
+    $('#modal').innerHTML = `<div class="dialog" role="dialog" aria-label="Settings"><div class="dhead"><h3>Settings</h3><button class="iconbtn" data-action="close-modal">${ic('x')}</button></div><div class="dtabs">${TABS.map(([k, l]) => `<button class="dtab${k === settingsTab ? ' on' : ''}" data-action="stab" data-t="${k}">${l}</button>`).join('')}</div><div class="dbody">${tabBody(settingsTab)}</div></div>`;
+    afterTab();
+  }
+  /* Re-render just the tab body (keeps scroll + the model-name box) — used after downloads / deletes. */
+  function rerenderSettingsBody() {
+    const m = $('#modal');
+    if (m.hidden) return;
+    const body = $('.dbody', m);
+    if (!body || !['connection', 'model'].includes(settingsTab)) return;
+    const top = body.scrollTop, pn = $('#pullName', body), v = pn && pn.value;
+    body.innerHTML = tabBody(settingsTab);
+    body.scrollTop = top;
+    if (v) { const n = $('#pullName', body); if (n) n.value = v; }
+    afterTab();
   }
   async function showCaps() {
     const el = $('#capsLine');
@@ -540,19 +762,18 @@
   }
   async function testConn() {
     const st = $('#connStatus');
-    if (st) { st.className = 'statusline'; st.innerHTML = '<span class="spin"></span> Connecting…'; }
+    if (st) { st.className = 'statusline'; st.innerHTML = '<span class="spin"></span> Checking…'; }
     client.showCache = {};
-    try {
-      const v = await client.version();
-      await refreshModels(true);
-      if (st) { st.className = 'statusline ok'; st.textContent = `Connected · Ollama ${v} · ${state.models.length} model(s)`; }
-      const sel = $('#setModel');
-      if (sel) sel.innerHTML = modelOptions(S.model) || '<option value="">(none found)</option>';
-      showCaps();
-    } catch (e) {
-      setConn('bad', 'Ollama not reachable');
-      if (st) { st.className = 'statusline bad'; st.textContent = e.message; }
+    const ok = await checkConn();
+    const sel = $('#setModel');
+    if (sel) sel.innerHTML = modelOptions(S.model) || '<option value="">(none yet)</option>';
+    const st2 = $('#connStatus');
+    if (st2) {
+      const b = OS.setup.banner(state.diag, OS.setup.env(), state.models.length);
+      st2.className = 'statusline ' + (ok ? 'ok' : 'bad');
+      st2.textContent = ok ? `Connected · Ollama ${state.diag.version || ''} · ${state.models.length} model(s)` : b.title;
     }
+    showCaps();
   }
   function onSettingInput(el) {
     const k = el.dataset.s;
@@ -565,7 +786,8 @@
     if (k === 'model') { renderModelSel(); updateBadge(); showCaps(); }
     if (['toolMode', 'agentMode'].includes(k)) { updateBadge(); syncToggles(); }
     if (['persona', 'selfReview', 'think'].includes(k)) syncToggles();
-    if (k === 'baseUrl') { clearTimeout(onSettingInput.t); onSettingInput.t = setTimeout(() => { client.showCache = {}; refreshModels(true); }, 700); }
+    if (k === 'memoryOn') { const x = $('#memCount'); if (x) x.style.opacity = v ? 1 : 0.4; }
+    if (k === 'baseUrl') { clearTimeout(onSettingInput.t); onSettingInput.t = setTimeout(() => { client.showCache = {}; checkConn(); }, 700); }
   }
   function applyTheme() {
     document.documentElement.dataset.theme = S.theme;
@@ -579,6 +801,81 @@
     const p = $('#personaSel');
     if (!p.options.length) p.innerHTML = Object.entries(OS.agent.PERSONAS).map(([k, v]) => `<option value="${k}">${v.name}</option>`).join('');
     p.value = S.persona;
+  }
+
+  /* ---------------- memory UI ---------------- */
+  async function refreshMem() {
+    try { state.mem = await OS.memory.list(); } catch (e) { state.mem = []; }
+    const x = $('#memCount');
+    if (x) x.textContent = state.mem.length || '';
+    return state.mem;
+  }
+  let memEdit = null;
+  function renderMemList() {
+    const el = $('#memList');
+    if (!el) return;
+    const q = (($('#memSearch') && $('#memSearch').value) || '').toLowerCase();
+    const list = state.mem.filter((m) => !q || m.text.toLowerCase().includes(q) || (m.tags || []).join(' ').toLowerCase().includes(q));
+    const tot = $('#memTotal');
+    if (tot) tot.textContent = `(${state.mem.length})`;
+    el.innerHTML = list.length ? list.map((m) => memEdit === m.id
+      ? `<div class="mem editing"><textarea class="memedit" data-id="${m.id}" rows="3">${esc(m.text)}</textarea><div class="ma"><button class="btn primary sm" data-action="mem-save" data-id="${m.id}">Save</button><button class="btn ghost sm" data-action="mem-cancel">Cancel</button></div></div>`
+      : `<div class="mem${m.pinned ? ' pin' : ''}"><div class="mt">${esc(m.text)}<small>${m.source === 'agent' ? 'saved by AI · ' : ''}${esc(new Date(m.updated).toLocaleDateString())}${m.tags && m.tags.length ? ' · ' + esc(m.tags.join(', ')) : ''}</small></div><div class="ma"><button class="iconbtn star${m.pinned ? ' on' : ''}" data-action="mem-pin" data-id="${m.id}" title="${m.pinned ? 'Unpin' : 'Pin — always keep in view'}">★</button><button class="iconbtn" data-action="mem-edit" data-id="${m.id}" title="Edit">${ic('pencil')}</button><button class="iconbtn" data-action="mem-del" data-id="${m.id}" title="Delete">${ic('trash')}</button></div></div>`).join('')
+      : `<div class="muted" style="padding:10px 2px;font-size:13px">${q ? 'No notes match.' : 'No notes yet. Add one above, or tell the AI “remember …”.'}</div>`;
+    if (memEdit) { const t = $('.memedit', el); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } }
+  }
+
+  /* ---------------- data / storage ---------------- */
+  const saveBlob = (blob, name) => { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); };
+  const stamp = () => new Date().toISOString().slice(0, 10);
+  async function refreshStorageInfo() {
+    const el = $('#storageInfo');
+    if (!el) return;
+    const u = await OS.store.usage();
+    const [fl, ch, me] = await Promise.all([OS.store.all(), OS.store.chats(), OS.store.memAll()]);
+    if (!$('#storageInfo')) return;
+    const warn = !u.persistent ? `<br><b style="color:var(--warn)">⚠ Your browser is not allowing permanent storage here (private window or blocked). Chats, memory and files will be lost when you close the tab — download a backup.</b>` : '';
+    el.innerHTML = `${ch.length} chat${ch.length === 1 ? '' : 's'} · ${me.length} memory note${me.length === 1 ? '' : 's'} · ${fl.length} file${fl.length === 1 ? '' : 's'} · using ${fmtB(u.used)}${u.quota ? ' of ' + fmtB(u.quota) + ' available' : ''}.<br>${u.persisted ? '<span style="color:var(--ok)">✓ Marked as permanent</span> — the browser will not clear it automatically.' : 'Not yet marked permanent — under disk pressure the browser may clear it. Press the button below.'}${warn}`;
+  }
+  async function doBackup() {
+    toast('Building backup…', 2500);
+    try {
+      const { blob, meta } = await OS.backup.export(S);
+      saveBlob(blob, `ollama-studio-backup-${stamp()}.zip`);
+      toast(`Backup saved: ${meta.counts.chats} chats, ${meta.counts.memory} notes, ${meta.counts.files} files`, 6000);
+    } catch (e) { toast('Backup failed: ' + e.message, 7000); }
+  }
+  async function doRestore(file) {
+    try {
+      const r = await OS.backup.import(file);
+      if (r.settings && confirm('Also restore the settings stored in this backup? (Your API keys are kept.)')) {
+        const keep = S.image && S.image.key;
+        S = { ...DEFAULTS, ...r.settings, image: { ...DEFAULTS.image, ...(r.settings.image || {}), key: keep || '' } };
+        saveSettings(); applyTheme(); syncToggles(); checkConn();
+      }
+      state.chats = await OS.store.chats(); renderSidebar(); await refreshMem(); refreshWs();
+      toast(`Restored ${r.chats} chats, ${r.memory} notes, ${r.files} files`, 6000);
+      if (!$('#modal').hidden) afterTab();
+    } catch (e) { toast('Restore failed: ' + e.message, 8000); }
+  }
+  function diagnostics() {
+    const safe = JSON.parse(JSON.stringify(S));
+    if (safe.image) safe.image.key = safe.image.key ? '(set)' : '';
+    const st = OS.store.status;
+    return [OS.setup.diagText(wizCtx()), 'storage: persistent=' + st.persistent + (st.error ? ' error=' + st.error : ''), 'conn: ' + state.conn, 'settings: ' + JSON.stringify(safe), 'errors (' + errLog.length + '):', ...errLog.slice(-15).map((x) => `  ${x.t} ${x.kind} ${x.m.split('\n')[0]}`)].join('\n');
+  }
+  async function resetCache(reload = true) {
+    try { const rs = await navigator.serviceWorker.getRegistrations(); await Promise.all(rs.map((r) => r.unregister())); } catch (e) {}
+    try { const ks = await caches.keys(); await Promise.all(ks.map((k) => caches.delete(k))); } catch (e) {}
+    if (reload) location.reload();
+  }
+  async function eraseEverything() {
+    if (state.busy) return toast('Stop the current run first.');
+    if (!confirm('Erase EVERYTHING on this device — all chats, files, memory notes and settings?\n\nTip: download a backup first (Cancel, then Settings → Data).')) return;
+    if (!confirm('This cannot be undone. Erase everything now?')) return;
+    await OS.store.clearChats(); await OS.store.clear(); await OS.store.memClear();
+    ['os.settings', 'os.last', 'os.persist'].forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
+    await resetCache(true);
   }
 
   /* ---------------- misc UI ---------------- */
@@ -607,7 +904,31 @@
     const a = t.dataset.action, d = t.dataset;
     switch (a) {
       case 'open-chat': openChat(d.id); break;
-      case 'del-chat': e.stopPropagation(); if (confirm('Delete this chat?')) { await OS.store.deleteChat(d.id); state.chats = await OS.store.chats(); if (state.chat.id === d.id) newChat(); else renderSidebar(); } break;
+      case 'del-chat': e.stopPropagation(); deleteChat(d.id); break;
+      case 'rename-chat': e.stopPropagation(); state.editingChat = d.id; renderSidebar(); break;
+      case 'recheck': { const b = t; b.disabled = true; await checkConn(); b.disabled = false; if (state.conn !== 'ok') toast("Still can't reach Ollama — finish the steps above, then try again.", 4000); break; }
+      case 'dl-script': saveBlob(new Blob([OS.setup.windowsScript(location.origin)], { type: 'text/plain' }), 'allow-ollama-studio.bat'); toast('Downloaded. Double-click it, then restart Ollama.', 6000); break;
+      case 'pull-model': pullModel(d.model); break;
+      case 'pull-custom': { const i = $('#pullName'); pullModel(i && i.value); break; }
+      case 'cancel-pull': { const r = state.pulls.get(d.model); if (r && r.ac) r.ac.abort(); break; }
+      case 'use-model': S.model = d.model; saveSettings(); renderModelSel(); updateBadge(); rerenderSettingsBody(); toast('Now using ' + d.model); break;
+      case 'del-model': deleteModel(d.model); break;
+      case 'reset-url': S.baseUrl = DEFAULTS.baseUrl; saveSettings(); { const f = $('input[data-s=baseUrl]'); if (f) f.value = S.baseUrl; } client.showCache = {}; checkConn(); break;
+      case 'mem-add': { const t2 = $('#memNew'); if (t2 && t2.value.trim()) { await OS.memory.add(t2.value.trim(), { source: 'user' }); t2.value = ''; await refreshMem(); renderMemList(); } break; }
+      case 'mem-del': { const old = state.mem.find((m) => m.id === d.id); await OS.memory.remove(d.id); await refreshMem(); renderMemList(); if (old) toast('Note deleted', 8000, { label: 'Undo', run: async () => { await OS.store.memPut(old); await refreshMem(); renderMemList(); } }); break; }
+      case 'mem-pin': { const m = state.mem.find((x) => x.id === d.id); if (m) { await OS.memory.update(d.id, { pinned: !m.pinned }); await refreshMem(); renderMemList(); } break; }
+      case 'mem-edit': memEdit = d.id; renderMemList(); break;
+      case 'mem-cancel': memEdit = null; renderMemList(); break;
+      case 'mem-save': { const ta = $('.memedit'); if (ta && ta.value.trim()) await OS.memory.update(d.id, { text: ta.value.trim() }); memEdit = null; await refreshMem(); renderMemList(); break; }
+      case 'mem-export': saveBlob(new Blob([JSON.stringify(state.mem, null, 2)], { type: 'application/json' }), `memory-${stamp()}.json`); break;
+      case 'mem-clear': if (state.mem.length && confirm(`Delete all ${state.mem.length} memory notes?`)) { const all = state.mem.slice(); await OS.memory.clear(); await refreshMem(); renderMemList(); toast('Memory cleared', 12000, { label: 'Undo', run: async () => { await OS.store.memPutMany(all); await refreshMem(); renderMemList(); } }); } break;
+      case 'persist-storage': { const g = await OS.store.persist(); toast(g ? 'Your data is now marked permanent ✓' : "The browser declined. Installing the app (⋮ → Install) or bookmarking the site usually helps. Meanwhile, use Download full backup.", 7000); refreshStorageInfo(); break; }
+      case 'backup': doBackup(); break;
+      case 'restore': $('#importBackup').click(); break;
+      case 'import-chats': $('#importChats').click(); break;
+      case 'copy-diag': copyText(diagnostics()); toast('Diagnostics copied — paste it wherever you ask for help.'); break;
+      case 'reset-cache': resetCache(true); break;
+      case 'erase-all': eraseEverything(); break;
       case 'toggle-tool': case 'toggle-group': {
         const b = state.chat.ui.flatMap((m) => m.blocks || []).find((x) => x.id === d.id);
         if (b) {
@@ -625,8 +946,9 @@
       case 'retry': retry(); break;
       case 'open-settings': openSettings(d.tab); break;
       case 'close-modal': closeModal(); break;
-      case 'stab': settingsTab = d.t; renderSettings(); break;
+      case 'stab': settingsTab = d.t; renderSettings(); if (d.t === 'connection') checkConn(); break;
       case 'test-conn': testConn(); break;
+      case 'goto-memory': openSettings('memory'); break;
       case 'suggest': { const i = $('#input'); i.value = SUGGEST[+d.i].p; autosize(); i.focus(); break; }
       case 'rm-att': state.atts.splice(+d.i, 1); renderAtts(); break;
       case 'toggle-folder': if (state.open.has(d.path)) state.open.delete(d.path); else state.open.add(d.path); renderTree(); break;
@@ -635,15 +957,40 @@
       case 'import-ws': $('#importZip').click(); break;
       case 'export-chats': exportChats(); break;
       case 'clear-ws': if (confirm('Delete ALL workspace files?')) { await OS.store.clear(); refreshWs(); toast('Workspace cleared'); } break;
-      case 'clear-chats': if (confirm('Delete ALL chats?')) { for (const c of await OS.store.chats()) await OS.store.deleteChat(c.id); state.chats = []; closeModal(); newChat(); } break;
-      case 'reset-settings': if (confirm('Reset all settings?')) { localStorage.removeItem('os.settings'); S = loadSettings(); applyTheme(); renderSettings(); syncToggles(); refreshModels(true); } break;
+      case 'clear-chats': closeModal(); clearAllChats(); break;
+      case 'reset-settings': if (confirm('Reset all settings? (Chats, files and memory are kept.)')) { localStorage.removeItem('os.settings'); S = loadSettings(); applyTheme(); renderSettings(); syncToggles(); client.showCache = {}; checkConn(); } break;
     }
+  });
+  document.addEventListener('click', (e) => {
+    const sm = e.target.closest && e.target.closest('details.think > summary');
+    if (!sm || !state.chat) return;
+    const d = sm.parentElement, mi = d.closest('.msg') && +d.closest('.msg').dataset.i;
+    setTimeout(() => { const m = state.chat.ui[mi], b = m && m.blocks && m.blocks[+d.dataset.bi]; if (b) b.open = d.open; }, 0);
   });
   document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.s) onSettingInput(e.target); });
   document.addEventListener('change', (e) => {
     if (e.target.dataset && e.target.dataset.s) onSettingInput(e.target);
-    if (e.target.id === 'importZip' && e.target.files[0]) importZip(e.target.files[0]);
+    const f = e.target.files && e.target.files[0];
+    if (e.target.id === 'importZip' && f) { importZip(f); e.target.value = ''; }
+    if (e.target.id === 'importBackup' && f) { if (confirm('Restore this backup? Chats, notes and files are merged into what you have now.')) doRestore(f); e.target.value = ''; }
+    if (e.target.id === 'importChats' && f) { f.text().then((t) => OS.backup.importChatsJson(t)).then(async (n) => { state.chats = await OS.store.chats(); renderSidebar(); toast(`Imported ${n} chat${n === 1 ? '' : 's'}`); }).catch((err) => toast('Import failed: ' + err.message, 6000)); e.target.value = ''; }
+    if (e.target.classList && e.target.classList.contains('ren')) commitRename(e.target.dataset.id, e.target.value);
   });
+  document.addEventListener('keydown', (e) => {
+    if (!e.target.classList || !e.target.classList.contains('ren')) return;
+    if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
+    if (e.key === 'Escape') { e.target.dataset.cancel = '1'; state.editingChat = null; renderSidebar(); }
+  });
+  document.addEventListener('focusout', (e) => { if (e.target.classList && e.target.classList.contains('ren') && !e.target.dataset.cancel && state.editingChat) commitRename(e.target.dataset.id, e.target.value); });
+  document.addEventListener('input', (e) => {
+    if (e.target.id === 'chatSearch') { state.chatFilter = e.target.value; renderSidebar(); }
+    if (e.target.id === 'memSearch') renderMemList();
+  });
+  $('#clearChats').onclick = clearAllChats;
+  $('#openMemory').onclick = () => openSettings('memory');
+  $('#chatTitle').ondblclick = () => { if (state.chat && state.chat.ui.length) { state.editingChat = state.chat.id; renderSidebar(); $('#app').classList.add('side-open'); } };
+  addEventListener('os-memory', () => { refreshMem(); if (!$('#modal').hidden && settingsTab === 'memory') renderMemList(); });
+  addEventListener('beforeunload', () => { if (state.chat && state.busy) saveNow(); });
 
   $('#newChat').onclick = newChat;
   $('#menuBtn').onclick = () => $('#app').classList.add('side-open');
@@ -664,7 +1011,12 @@
   $('#tgReview').onchange = (e) => { S.selfReview = e.target.checked; saveSettings(); };
   $('#tgThink').onchange = (e) => { S.think = e.target.checked; saveSettings(); };
   $('#sendBtn').onclick = () => (state.busy ? stop() : doSend());
-  function doSend() { const i = $('#input'); const v = i.value; i.value = ''; autosize(); send(v); }
+  async function doSend() {
+    const i = $('#input'), v = i.value;
+    i.value = ''; autosize();
+    const ok = await send(v);
+    if (ok === false && !i.value) { i.value = v; autosize(); }
+  }
   $('#input').addEventListener('input', autosize);
   $('#input').addEventListener('keydown', (e) => {
     const touch = matchMedia('(pointer:coarse)').matches;
@@ -693,12 +1045,14 @@
       const last = localStorage.getItem('os.last');
       const c = last && state.chats.find((x) => x.id === last);
       if (c) { c.ui.forEach((m) => { if (m.role === 'assistant' && !m.done) { m.done = true; m.error = 'Interrupted (page was closed).'; } }); state.chat = c; }
-    } catch (e) { console.warn(e); }
+    } catch (e) { logErr('boot', e); }
     if (!state.chat) state.chat = { id: uid(), title: 'New chat', created: Date.now(), updated: Date.now(), messages: [], ui: [] };
     renderAll();
     refreshWs();
-    refreshModels(true).then(() => { if (!state.chat.ui.length) renderThread(); });
-    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+    refreshMem();
+    if (OS.store.status && OS.store.status.persistent === false) toast("Your browser isn't allowing saved data here (private window?). Chats won't survive closing the tab.", 9000);
+    checkConn();
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   boot();
   window.OSApp = { state, send, openFile, openSettings, get settings() { return S; } };

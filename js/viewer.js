@@ -7,10 +7,13 @@
   const colLetter = (i) => { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
   const urls = [];
   const blobUrl = (b) => { const u = URL.createObjectURL(b); urls.push(u); return u; };
-  function cleanup() { while (urls.length) URL.revokeObjectURL(urls.pop()); }
+  const cleanups = [];
+  function cleanup() { while (urls.length) URL.revokeObjectURL(urls.pop()); while (cleanups.length) { try { cleanups.pop()(); } catch (e) {} } }
 
   const SHIM = `<script>(function(){function mk(){var d={};return{getItem:function(k){return k in d?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}}
 try{window.localStorage.getItem('x')}catch(e){try{Object.defineProperty(window,'localStorage',{value:mk()});Object.defineProperty(window,'sessionStorage',{value:mk()})}catch(_){}}})();<\/script>`;
+  /* Lets multi-page sites work inside the sandboxed preview: local links are routed to the parent, which swaps the page. */
+  const NAV = `<script>document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(!h||h.charAt(0)==='#'||/^(mailto:|tel:|javascript:)/i.test(h))return;e.preventDefault();if(/^(https?:)?\\/\\//i.test(h)){window.open(h,'_blank','noopener');return}parent.postMessage({osnav:h},'*')},true);<\/script>`;
 
   async function projectHtml(rec) {
     const html = await rec.blob.text();
@@ -36,7 +39,7 @@ try{window.localStorage.getItem('x')}catch(e){try{Object.defineProperty(window,'
       const f = await get(el.getAttribute(attr));
       if (f) el.setAttribute(attr, await OS.builders.toDataURL(f.blob, f.blob.type || OS.store.mimeOf(f.path)));
     }
-    doc.head.insertAdjacentHTML('afterbegin', SHIM);
+    doc.head.insertAdjacentHTML('afterbegin', SHIM + NAV);
     return '<!doctype html>' + doc.documentElement.outerHTML;
   }
 
@@ -118,14 +121,41 @@ try{window.localStorage.getItem('x')}catch(e){try{Object.defineProperty(window,'
         return { extra };
       } else if (e === 'html' || e === 'htm') {
         const code = await rec.blob.text();
-        const mode = { run: true };
+        const bar = document.createElement('div');
+        bar.className = 'navbar';
+        bar.innerHTML = '<button class="iconbtn" data-nav="back" title="Back">' + OS.ui.icon('chev', 'flip') + '</button><span class="navpath"></span>';
         const frame = document.createElement('iframe');
         frame.className = 'appframe';
         frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-downloads');
-        frame.srcdoc = await projectHtml(rec);
+        const hist = [rec.path];
+        const show = async (p) => {
+          const r2 = p === rec.path ? rec : await OS.store.get(p);
+          if (!r2) { frame.srcdoc = '<body style="font:15px system-ui;padding:24px;color:#888">Page not found in the workspace: ' + esc(p) + '</body>'; }
+          else frame.srcdoc = await projectHtml(r2);
+          bar.querySelector('.navpath').textContent = p;
+          bar.querySelector('[data-nav=back]').disabled = hist.length < 2;
+        };
+        bar.querySelector('[data-nav=back]').onclick = () => { if (hist.length > 1) { hist.pop(); show(hist[hist.length - 1]); } };
+        const onMsg = (ev) => {
+          if (ev.source !== frame.contentWindow || !ev.data || typeof ev.data.osnav !== 'string') return;
+          const cur = hist[hist.length - 1];
+          const parts = dirname(cur) ? dirname(cur).split('/') : [];
+          let h = ev.data.osnav.split('#')[0].split('?')[0];
+          if (h.startsWith('/')) { parts.length = 0; }
+          for (const seg of h.split('/')) { if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg); }
+          let target = parts.join('/');
+          if (!/\.html?$/i.test(target)) target = target ? target.replace(/\/$/, '') + '/index.html' : 'index.html';
+          hist.push(target); show(target);
+        };
+        window.addEventListener('message', onMsg);
+        cleanups.push(() => window.removeEventListener('message', onMsg));
+        out.appendChild(bar);
         out.appendChild(frame);
+        await show(rec.path);
         extra.push({ label: 'Source', icon: 'code', run: () => { out.innerHTML = `<pre class="code">${esc(code)}</pre>`; } });
         extra.push({ label: 'Fullscreen', icon: 'eye', run: () => frame.requestFullscreen && frame.requestFullscreen() });
+      } else if (e === 'mp4' || e === 'webm') {
+        out.innerHTML = `<div class="imgwrap"><video controls playsinline preload="metadata" src="${blobUrl(rec.blob)}" style="max-width:100%;max-height:100%;border-radius:10px;background:#000"></video></div>`;
       } else if (e === 'xlsx' || e === 'xls' || e === 'csv') {
         let sheets;
         if (src && src.tool === 'create_spreadsheet') sheets = src.args.sheets.map((s, i) => OS.builders.normSheet(s, i));

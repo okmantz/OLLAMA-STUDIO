@@ -4,26 +4,75 @@
 
   class NetError extends Error {
     constructor(base, cause) {
-      super(`Can't reach Ollama at ${base}. Make sure Ollama is running and allows this website (OLLAMA_ORIGINS). Open Settings → Connection for the exact commands.`);
+      super(`Can't reach Ollama at ${base}. Open Settings → Connection — Studio will tell you exactly what's missing and how to fix it.`);
       this.name = 'NetError';
       this.cause = cause;
+      this.base = base;
     }
   }
+  /* Turn raw Ollama / network errors into plain-language messages with a next step. */
+  function friendly(e, model) {
+    const m = String((e && e.message) || e || '');
+    if (e && e.name === 'NetError') return m;
+    if (/not found|pull model manifest|file does not exist/i.test(m) && (e.status === 404 || /model/i.test(m))) return `Model "${model || ''}" isn't installed on this Ollama. Open Settings → Model and download it (or pick another model).`;
+    if (/requires more system memory|out of memory|unable to allocate|cudaMalloc|insufficient memory/i.test(m)) return 'This model needs more memory than your computer has free. Pick a smaller model, or lower the context window in Settings → Model. (' + m.slice(0, 160) + ')';
+    if (/does not support tools|tool/i.test(m) && e.status === 400) return m;
+    if (/context length|num_ctx|too long|exceeds the context/i.test(m)) return 'The conversation is longer than the model\'s context window. Start a new chat or raise the context window in Settings → Model. (' + m.slice(0, 120) + ')';
+    if (e && e.name === 'TimeoutError') return 'Ollama took too long to answer. It may still be loading the model — wait a moment and try again.';
+    return m;
+  }
+  const normBase = (u) => {
+    let s = String(u || '').trim();
+    if (!s) return 'http://localhost:11434';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = (/^(localhost|127\.|\[::1\]|0\.0\.0\.0)/i.test(s) ? 'http://' : 'https://') + s;
+    return s.replace(/\/+$/, '').replace(/\/(api|v1)(\/.*)?$/i, '');
+  };
 
   class Client {
     constructor(getCfg) { this.cfg = getCfg; this.showCache = {}; }
-    base() { return String(this.cfg().baseUrl || 'http://localhost:11434').trim().replace(/\/+$/, ''); }
+    base() { return normBase(this.cfg().baseUrl); }
     async fetch(path, opts) {
       try { return await fetch(this.base() + path, opts); }
-      catch (e) { if (e && e.name === 'AbortError') throw e; throw new NetError(this.base(), e); }
+      catch (e) { if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) throw e; throw new NetError(this.base(), e); }
     }
-    async json(path, opts) {
-      const r = await this.fetch(path, opts);
-      if (!r.ok) throw new Error('Ollama ' + r.status + ': ' + (await r.text()).slice(0, 300));
+    /* Quick JSON calls get a timeout so a hung server can never freeze the UI. */
+    async json(path, opts = {}, timeout = 10000) {
+      const sig = opts.signal || (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeout) : undefined);
+      const r = await this.fetch(path, { ...opts, signal: sig });
+      if (!r.ok) { const t = (await r.text()).slice(0, 300); let m = t; try { m = JSON.parse(t).error || t; } catch (e) {} const err = new Error(m || 'Ollama ' + r.status); err.status = r.status; throw err; }
       return r.json();
     }
     async tags() { return (await this.json('/api/tags')).models || []; }
     async version() { return (await this.json('/api/version')).version; }
+    async ps() { try { return (await this.json('/api/ps')).models || []; } catch (e) { return []; } }
+    async del(model) {
+      const r = await this.fetch('/api/delete', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, name: model }) });
+      if (!r.ok) throw new Error((await r.text()).slice(0, 200) || 'Delete failed (' + r.status + ')');
+      delete this.showCache[model];
+    }
+    /* Download a model. onProgress({status, pct, completed, total}) */
+    async pull(model, onProgress, signal) {
+      const r = await this.fetch('/api/pull', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, name: model, stream: true }), signal });
+      if (!r.ok) { const t = await r.text(); let m = t; try { m = JSON.parse(t).error || t; } catch (e) {} const err = new Error(m); err.status = r.status; throw err; }
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      let buf = '', ok = false;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+          if (!line) continue;
+          let o; try { o = JSON.parse(line); } catch (e) { continue; }
+          if (o.error) throw new Error(o.error);
+          if (o.status === 'success') ok = true;
+          onProgress && onProgress({ status: o.status, digest: o.digest, completed: o.completed, total: o.total, pct: o.total ? Math.round((o.completed / o.total) * 100) : undefined });
+        }
+      }
+      if (!ok) throw new Error('The download ended before Ollama reported success. Check your connection and try again.');
+      delete this.showCache[model];
+    }
     async show(model) {
       if (this.showCache[model]) return this.showCache[model];
       try {
@@ -45,6 +94,7 @@
         try { msg = JSON.parse(t).error || t; } catch (e) {}
         const err = new Error(msg);
         err.status = r.status;
+        err.model = model;
         throw err;
       }
       const reader = r.body.getReader();
@@ -138,5 +188,5 @@
     } catch (e) { return false; }
   }
 
-  OS.ollama = { Client, NetError, parseTextToolCalls, repairJson, isMixedContent };
+  OS.ollama = { Client, NetError, parseTextToolCalls, repairJson, isMixedContent, friendly, normBase };
 })(typeof window !== 'undefined' ? window : globalThis);

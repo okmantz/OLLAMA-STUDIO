@@ -12,6 +12,16 @@ OPERATING LOOP
 5. IMPROVE — If anything is thin, wrong, inconsistent, or a tool returned ok:false or warnings, fix it with edit_file or re-create the file.
 6. DELIVER — When done, call deliver with a short summary (what you made, key assumptions) and the file paths.
 
+CHOOSING TOOLS
+- Word/PDF/Markdown/HTML documents → create_document (use "formats" for several at once). Spreadsheets/Excel/CSV → create_spreadsheet. PowerPoint/slides → create_presentation.
+- Websites, landing pages, web apps, games → create_website (multi-page, verified links, live preview). Other code projects → create_code_project. Single files → write_file.
+- Images: logos/icons/illustrations/diagrams → create_image (SVG, optional PNG); charts → create_chart; photos/AI art → create_image with a prompt (only if the user connected an image backend).
+- Video → create_video (scenes with animated titles, bullets, images, charts → MP4). Animated/interactive pieces → HTML+JS via create_website.
+- Calculations, data work, PDFs/Office files by script → run_javascript / run_python.
+- Facts you do not know or that may have changed → web_search / web_fetch; never invent sources or statistics.
+- Durable user facts and preferences → memory_save (only when the user asks or states something lasting); look things up with memory_search; the MEMORY list below is always in view.
+- Big jobs with independent parts (e.g. website + deck + report) → hand self-contained pieces to specialist sub-agents with delegate, then inspect their output yourself and fix problems before deliver. Do small jobs yourself.
+
 QUALITY RULES
 - Be accurate and specific: real structure, concrete figures with stated assumptions, no lorem ipsum / TBD / "insert here" unless asked. Business-grade deliverables are thorough, not skeletal.
 - Documents: title, clear headings, executive summary where fitting, tables for data. Spreadsheets: header row, numbers as numbers, formulas for anything derived, separate sheets (Assumptions / Model / Summary) when useful. Decks: one idea per slide, short bullets, charts for numbers, speaker notes. Code: complete, runnable files plus a README; no stubs or elisions.
@@ -58,6 +68,10 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
     const limit = numCtx * 3.2 * 0.72;
     const total = () => messages.reduce((n, m) => n + approx(m), 0);
     const out = messages.map((m) => ({ ...m }));
+    // Images are only needed in the current turn; resending old base64 every request is slow and wastes context.
+    let lastUser = -1;
+    for (let i = out.length - 1; i >= 0; i--) if (out[i].role === 'user' && !String(out[i].content).startsWith('<tool_response')) { lastUser = i; break; }
+    for (let i = 0; i < lastUser; i++) if (out[i].images) { delete out[i].images; out[i].content = String(out[i].content) + '\n[image attached earlier — no longer shown]'; }
     const cut = Math.max(0, out.length - keepTail);
     for (let i = 0; i < cut; i++) {
       const m = out[i];
@@ -84,12 +98,24 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
     const lines = all.slice(0, 60).map((f) => `- ${f.path} (${OS.tools.kb(f.size)})`);
     return `Workspace files (${all.length}):\n${lines.join('\n')}${all.length > 60 ? '\n- …more (use organize_files list)' : ''}`;
   }
+  /* Tools offered to the model, honouring the user's settings. */
+  const MEM_TOOLS = /^memory_/;
+  function toolsFor(s, depth = 0) {
+    return OS.tools.defs.filter((d) => {
+      const n = d.function.name;
+      if (n === 'delegate' && (s.subAgents === false || depth > 0)) return false;
+      if (/^web_/.test(n) && s.webAccess === false) return false;
+      if (MEM_TOOLS.test(n) && s.memoryOn === false) return false;
+      return true;
+    });
+  }
   async function buildSystem(s, mode, extra = '') {
-    const tools = OS.tools.defs;
+    const tools = toolsFor(s);
     let sys = BASE_PROMPT;
     const p = PERSONAS[s.persona] || PERSONAS.auto;
     if (p.prompt) sys += '\n\n' + p.prompt;
     if (s.systemExtra && s.systemExtra.trim()) sys += '\n\nUSER INSTRUCTIONS (always apply):\n' + s.systemExtra.trim();
+    try { const mb = await OS.memory.promptBlock(s); if (mb) sys += '\n\n' + mb; } catch (e) {}
     sys += '\n\n' + (await workspaceListing());
     sys += '\nToday: ' + new Date().toString().slice(0, 33);
     if (mode === 'prompt') sys += PROMPT_MODE(tools);
@@ -110,6 +136,8 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
       onFile: (rec, v) => { files.add(rec.path); emit({ type: 'file', path: rec.path, size: rec.size, verification: v }); },
       onPlan: (steps) => emit({ type: 'plan', steps }),
       onDeliver: (d) => emit({ type: 'deliver', ...d }),
+      client, emit, depth: 0,
+      listModels: async () => { try { return (await client.tags()).map((m) => m.name); } catch (e) { return []; } },
     };
     let model = s.model;
     if (!model) throw new Error('No model selected. Open Settings and choose an Ollama model.');
@@ -145,7 +173,7 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
         let content = '', thinking = '', calls = [], usage = null;
         emit({ type: 'step-start', step: totalSteps });
         const doChat = async (m) => {
-          for await (const part of client.chat({ model: curModel, messages: req, tools: useTools && m === 'native' ? OS.tools.defs : undefined, options, think: canThink ? true : (caps.thinking === true ? false : undefined), keepAlive: s.keepAlive, signal })) {
+          for await (const part of client.chat({ model: curModel, messages: req, tools: useTools && m === 'native' ? toolsFor(s) : undefined, options, think: canThink ? true : (caps.thinking === true ? false : undefined), keepAlive: s.keepAlive, signal })) {
             const mm = part.message || {};
             if (mm.thinking) { thinking += mm.thinking; emit({ type: 'thinking', delta: mm.thinking }); }
             if (mm.content) { content += mm.content; emit({ type: 'text', delta: mm.content }); }
@@ -212,7 +240,8 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
           const n = (seen.get(key) || 0) + 1;
           seen.set(key, n);
           let res;
-          if (n > 2 && !/^(update_plan|deliver|organize_files|search_files|read_file|inspect_file)$/.test(name)) res = { ok: false, error: 'You already made this exact call twice. Change your approach (different arguments, a different tool) or call deliver.', summary: '✗ repeated call blocked' };
+          if (!toolsFor(s).some((d) => d.function.name === name)) res = { ok: false, error: 'The tool "' + name + '" is turned off in Settings. Use another approach.', summary: '✗ tool disabled' };
+          else if (n > 2 && !/^(update_plan|deliver|organize_files|search_files|read_file|inspect_file|memory_search|web_search)$/.test(name)) res = { ok: false, error: 'You already made this exact call twice. Change your approach (different arguments, a different tool) or call deliver.', summary: '✗ repeated call blocked' };
           else res = await OS.tools.run(name, args, ctx);
           toolRuns++;
           emit({ type: 'tool-end', id, name, result: res });
@@ -255,5 +284,5 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
     return s;
   }
 
-  OS.agent = { run, PERSONAS, BASE_PROMPT, fit };
+  OS.agent = { run, PERSONAS, BASE_PROMPT, fit, toolsFor, buildSystem, workspaceListing, PROMPT_MODE, safeParse, compactResult };
 })(typeof window !== 'undefined' ? window : globalThis);

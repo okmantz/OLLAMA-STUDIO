@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07080d">
+<meta name="color-scheme" content="dark light">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="description" content="Ollama Studio — an autonomous creation agent for your local Ollama models. Documents, spreadsheets, decks, code projects, images and ZIPs.">
+<title>Ollama Studio</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="app">
+  <div id="backdrop"></div>
+
+  <aside id="sidebar" aria-label="Chats">
+    <div class="brand">
+      <div class="logo"><svg viewBox="0 0 24 24"><use href="#i-sparkle"/></svg></div>
+      <div><b>Ollama Studio</b><small>Autonomous creation agent</small></div>
+    </div>
+    <button id="newChat" class="btn primary wide"><svg class="ic"><use href="#i-plus"/></svg>New chat</button>
+    <div class="sidelabel">Recent</div>
+    <nav id="chatList"></nav>
+    <div class="sidefoot">
+      <button id="connPill" class="conn" title="Connection status"><i class="dot"></i><span>Checking…</span></button>
+      <button id="openSettings" class="btn ghost wide"><svg class="ic"><use href="#i-sliders"/></svg>Settings</button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="topbar">
+      <button id="menuBtn" class="iconbtn mobile-only" aria-label="Menu"><svg class="ic"><use href="#i-menu"/></svg></button>
+      <div class="titlebox"><span id="chatTitle">New chat</span></div>
+      <div class="topctl">
+        <select id="modelSel" title="Model" aria-label="Model"></select>
+        <span id="modeBadge" class="badge" title="Tool-calling mode"></span>
+        <button id="wsBtn" class="btn ghost"><svg class="ic"><use href="#i-folder"/></svg><span class="hide-sm">Files</span><b id="wsCount" class="count">0</b></button>
+      </div>
+    </header>
+
+    <section id="thread" aria-live="polite"></section>
+
+    <footer id="composerWrap">
+      <div id="dropHint">Drop files to attach</div>
+      <div id="composer">
+        <div id="attTray"></div>
+        <textarea id="input" rows="1" placeholder="Describe what you want to create…" enterkeyhint="send" autocomplete="off"></textarea>
+        <div class="crow">
+          <div class="ctl">
+            <button id="attachBtn" class="iconbtn" title="Attach files" aria-label="Attach"><svg class="ic"><use href="#i-paperclip"/></svg></button>
+            <input id="fileIn" type="file" multiple hidden>
+            <select id="personaSel" title="Mode" aria-label="Mode"></select>
+            <label class="chip toggle" title="Let the model call tools to create files"><input type="checkbox" id="tgAgent"><span>Agent</span></label>
+            <label class="chip toggle" title="After finishing, re-inspect every file against your request and fix problems"><input type="checkbox" id="tgReview"><span>Self-review</span></label>
+            <label class="chip toggle hide-xs" title="Show reasoning (thinking models only)"><input type="checkbox" id="tgThink"><span>Think</span></label>
+          </div>
+          <div class="send">
+            <span id="statusLine"></span>
+            <button id="sendBtn" class="sendbtn" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button>
+          </div>
+        </div>
+      </div>
+      <p class="fine">Runs on your own Ollama. Local models can make mistakes — always check important files.</p>
+    </footer>
+  </main>
+
+  <aside id="workspace" aria-label="Workspace files">
+    <div class="wshead">
+      <b>Workspace</b>
+      <div class="wsact">
+        <button id="wsUpload" class="iconbtn" title="Upload files"><svg class="ic"><use href="#i-upload"/></svg></button>
+        <button id="wsZip" class="iconbtn" title="Download everything as ZIP"><svg class="ic"><use href="#i-download"/></svg></button>
+        <button id="wsClose" class="iconbtn" title="Close"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+    <div id="wsList">
+      <div class="search"><svg class="ic"><use href="#i-search"/></svg><input id="wsSearch" placeholder="Search files" autocomplete="off"></div>
+      <div id="wsTree"></div>
+    </div>
+    <div id="wsPreview" hidden>
+      <div class="pvbar">
+        <button id="pvBack" class="iconbtn" title="Back"><svg class="ic" style="transform:rotate(180deg)"><use href="#i-chev"/></svg></button>
+        <div class="pvname"><b id="pvName"></b><small id="pvMeta"></small></div>
+        <div id="pvActions"></div>
+      </div>
+      <div id="pvBody"></div>
+    </div>
+  </aside>
+</div>
+
+<div id="modal" hidden></div>
+<div id="toasts"></div>
+
+<!-- icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h6"/></symbol>
+    <symbol id="i-table" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 10h18M3 15h18M9 4v16M15 4v16"/></symbol>
+    <symbol id="i-slides" viewBox="0 0 24 24"><path d="M3 4h18v12H3zM8 20h8M12 16v4"/></symbol>
+    <symbol id="i-zip" viewBox="0 0 24 24"><path d="M21 8v13H3V8M1 3h22v5H1zM10 12h4"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM20 16l-5-5-8 8"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M5 21h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 16l.7 1.8 1.8.7-1.8.7L19 21l-.7-1.8-1.8-.7 1.8-.7z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><path d="M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.3-4.3"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15V5a1 1 0 0 1 1-1h10"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
+    <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M3 6l1 1 2-2M3 12l1 1 2-2M3 18l1 1 2-2"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></symbol>
+  </defs>
+</svg>
+
+<script src="js/libs.js"></script>
+<script src="js/store.js"></script>
+<script src="js/md.js"></script>
+<script src="js/builders.js"></script>
+<script src="js/verify.js"></script>
+<script src="js/tools.js"></script>
+<script src="js/ollama.js"></script>
+<script src="js/agent.js"></script>
+<script src="js/viewer.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -204,6 +204,7 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
     const useTools = s.agentMode !== false;
     if (images && images.length && caps.vision === false) { emit({ type: 'toast', text: model + ' has no vision support — images were saved but not shown to the model.' }); images = []; }
 
+    const histLenBeforeTurn = chat.messages.length;
     const userMsg = { role: 'user', content: text };
     if (images && images.length) userMsg.images = images;
     chat.messages.push(userMsg);
@@ -367,7 +368,28 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
       emit({ type: 'toast', text: 'Reached the step limit for this run.' });
     }
 
-    await loop(s.maxSteps || 24, 'main');
+    try {
+      await loop(s.maxSteps || 24, 'main');
+    } catch (e) {
+      /* Defense-in-depth: a model can go completely silent generating a large create_document
+         argument inside a native tool call (nothing streams until the whole call is assembled),
+         which trips the stall timer even though quick-mode routing missed this request. If that
+         happens on the very first step — before any tool ran or anything was delivered — and the
+         request reads like a plain "write me a PDF/Word/Markdown/text doc" ask, retry once through
+         the quick lane (plain streamed text, no tool schemas) instead of failing outright. */
+      const looksLikePlainDoc = OS.quick && s.quickMode !== false
+        && /\b(pdf|docx|\.md\b|markdown|\.txt\b|plain[- ]?text|text file)\b/i.test(text)
+        && /\b(create|make|build|generate|write|draft|produce|prepare|compose|put together|give me|i need|i want|can you|could you|please)\b/i.test(text)
+        && String(text || '').trim().length <= 1400 && !(images && images.length);
+      if (e && e.name === 'StallError' && totalSteps <= 1 && toolRuns === 0 && !deliverCalled && looksLikePlainDoc) {
+        chat.messages.length = histLenBeforeTurn; // drop this turn's partial (failed) attempt, keep prior history
+        emit({ type: 'draft-clear' });
+        emit({ type: 'toast', text: "The model went silent building that in one tool call — retrying as a plain streamed document instead." });
+        emit({ type: 'status', text: 'Switching to quick mode…' });
+        return await OS.quick.run({ chat, text, settings: s, signal, emit, client, caps });
+      }
+      throw e;
+    }
 
     // Self-review pass: a second look at the finished files against the original request. Skipped for small jobs, where it only costs time.
     const substantial = files.size >= 2 || toolRuns >= 5 || text.length > 500;

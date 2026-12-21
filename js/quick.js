@@ -14,8 +14,22 @@
     ['txt', /\.txt\b|\bplain[- ]?text\b|\btext file\b/i],
   ];
   const MAKE = /\b(create|make|build|generate|write|draft|produce|prepare|compose|put together|give me|i need|i want|can you|could you|please)\b|\b(pdf|docx|document)\s+(of|about|on|for|that|with|explaining|covering|containing)\b/i;
-  /* anything that is not a plain document, or that works on existing files, goes to the full agent */
-  const BLOCK = /\b(spreadsheets?|excel|xlsx|csv|workbook|slides?|deck|powerpoint|pptx|presentation|zip|archive|bundle|web ?site|landing page|web ?app|\bapp\b|video|mp4|logo|image|svg|chart|graph|diagram|script|python|javascript|html|code|program|edit|update|modify|fix|revise|rewrite|convert|translate|summari[sz]e|proofread|merge|combine|split|extract|rename|delete|remove|inspect|attached|attachment|upload|uploads|outputs)\b|\buploads\/|\boutputs\//i;
+  /* anything that is not a plain document, or that works on existing files, goes to the full agent.
+     Two tiers:
+     - ALWAYS: artifact-type words that are essentially never the mere TOPIC of a document (nobody writes
+       "a PDF about spreadsheets" meaning they want a spreadsheet) — bare mention always routes to the full agent.
+     - CONTEXTUAL: generic nouns ("code", "chart", "diagram", "python", "html"…) that are extremely common as
+       plain subject matter ("a PDF on the solidity code", "a report on chart patterns") but can also name a
+       second deliverable ("write a script and also a PDF"). These only block when they are the direct object
+       of a creation verb (the thing being asked for), not just a word appearing anywhere in the request. */
+  const ALWAYS_BLOCK = /\b(spreadsheets?|excel|xlsx|csv|workbook|slides?|deck|powerpoint|pptx|presentation|zip|archive|bundle|web ?site|landing page|web ?app|\bapp\b|video|mp4|logo|svg|edit|update|modify|fix|revise|rewrite|convert|translate|summari[sz]e|proofread|merge|combine|split|extract|rename|delete|remove|inspect|attached|attachment|upload|uploads|outputs)\b|\buploads\/|\boutputs\//i;
+  const CTX_WORD = 'images?|charts?|graphs?|diagrams?|scripts?|python|javascript|html|code|programs?';
+  const CTX_RE = new RegExp('\\b(?:' + CTX_WORD + ')\\b', 'i');
+  const CTX_VERB = '(?:create|make|build|generate|write|draft|produce|prepare|compose|design|develop|put together|code up)';
+  const CTX_FORMAT_WORD = 'pdf|docx?|word|markdown|txt|document|report|file|doc';
+  const CTX_FILLER = '(?:(?!' + CTX_FORMAT_WORD + ')\\w+\\s+){0,2}';
+  const CTX_DIRECT_OBJECT = new RegExp(CTX_VERB + '\\s+(?:an?\\s+|the\\s+|some\\s+|me\\s+(?:an?\\s+)?)?' + CTX_FILLER + '\\b(?:' + CTX_WORD + ')\\b', 'i');
+  const BLOCK = { test: (t) => ALWAYS_BLOCK.test(t) || (CTX_RE.test(t) && CTX_DIRECT_OBJECT.test(t)) };
   const WEB = /\b(research|search|look ?up|latest|current(?:ly)?|up[- ]to[- ]date|news|today|this (?:week|month|year)|cite|citations?|sources?|references?|statistics|market (?:size|data)|live price)\b|https?:\/\//i;
   const REF = /\b(it|that|this|these|those|the (?:document|doc|file|pdf|report|one))\b/i;
 

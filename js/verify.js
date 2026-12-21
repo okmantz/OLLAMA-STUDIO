@@ -106,7 +106,7 @@
       } else if (e === 'pdf') {
         const head = await rec.blob.slice(0, 5).text();
         if (head !== '%PDF-') { v.ok = false; v.warnings.push('Not a valid PDF header'); }
-        v.pages = rec.blob._pages || (rec.source && rec.source.pages) || undefined;
+        v.pages = rec.blob._pages || ((await rec.blob.text()).match(/\/Type\s*\/Page(?![s\w])/g) || []).length || undefined;
       } else if (e === 'xlsx') {
         const r = await xlsxInfo(rec.blob);
         v.sheets = r.sheets.map((s) => `${s.name} [${s.range}]`); v.formulas = r.formulas;

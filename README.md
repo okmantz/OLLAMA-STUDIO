@@ -4,12 +4,12 @@ A static web frontend that turns your local Ollama models into an autonomous age
 
 Everything runs in your browser. There is no backend, so it works on GitHub Pages.
 
-## What's new in 2.1 (speed + background chats)
-- **Chats run in the background.** Start a task, then open another chat, start a new one, search, or rename. The first keeps working (spinner in the sidebar, a ✓ toast when it finishes). Type while a chat is busy and your message is **queued** behind the current task. Stopping or deleting a chat only affects that chat.
-- **Quick mode.** A simple request like "make a PDF about X" is written in **one streamed pass** with a tiny prompt, shows the text as it's written, and is built locally. It no longer sends ~20 tool definitions or hides the whole document inside a tool call. It falls back to the full agent automatically if anything goes wrong.
-- **No more silent hangs.** Every model call has a first-token timeout and a stall timeout (Settings → Agent → Speed), runaway repetition is detected and cut off, and replies are capped at 8192 tokens by default (unlimited was the cause of "days").
-- **Smarter agent.** Only the tools a request can need are offered (smaller prompt, faster steps), the model is pre-loaded in the background, self-review only runs for bigger jobs, and one-file jobs finish without an extra model round trip.
-- **Parallel model requests** (Settings → Agent → Speed): leave at 1 unless Ollama runs with `OLLAMA_NUM_PARALLEL`; extra chats simply wait their turn.
+## What's new in 3.0 (no more frozen runs, much deeper output)
+- **Staged builder.** Documents, slides, spreadsheets, projects and zips are written piece by piece in plain streamed text, then built in your browser. Ollama sends nothing while a model writes a tool call, which is what caused "the model produced nothing for 10 minutes".
+- **Depth control** next to the message box: Quick (~800 words), Standard (~2,400), Deep (~4,800), Max (~8,500). Page or word counts in your request override it. Longer output takes proportionally longer.
+- **Research and sources.** Attachments are read in full and the relevant passages are given to each section. Web research uses Wikipedia, Stack Exchange, GitHub and Crossref; turn on *Settings → Agent → Read any web page* to add the open web. Cited sources are listed at the end.
+- **Projects and zips.** One file at a time with syntax checks. "Zip the files of github.com/owner/repo" downloads a public repo without using the model at all.
+- **Never lose work.** If a model stalls partway, what was written is still built or saved as a draft.
 
 ## Deploy (GitHub Pages, main root)
 1. Put every file from this folder at the **root** of the repo, including `.nojekyll`.
@@ -44,7 +44,7 @@ Every file is re-opened and verified after creation; a self-review pass can re-c
 
 **Sub-agents**: the lead agent can outsource self-contained jobs to a researcher, coder, writer, designer, analyst or reviewer, optionally on a different installed model (Settings → Agent).
 
-**Web access**: Settings → Agent → Web tools. Sites that allow cross-origin reads (Wikipedia, APIs, GitHub raw) work directly. Reading arbitrary pages needs a public CORS proxy, which is **off by default** because it shares the URLs the agent fetches with a third party.
+**Web access**: Settings → Agent → Web tools. Sites that allow cross-origin reads (Wikipedia, APIs, GitHub raw) work directly. Reading arbitrary pages needs a third-party reader or proxy, which is **off by default** because it shares the addresses and search queries with that service. These free services are rate-limited and can change.
 
 ## About "unrestricted"
 The app adds no content filters and ships no jailbreak text. What a model will do is decided by the model itself. If you want fewer refusals, pull an uncensored/abliterated variant (listed in Settings → Models). Settings → Agent has a "standing instructions" field for your own rules.

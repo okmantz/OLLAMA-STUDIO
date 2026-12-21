@@ -108,6 +108,7 @@
       .replace(/[\u2014]/g, ' - ')
       .replace(/\u2026/g, '...')
       .replace(/[\u00A0\u2007\u202F]/g, ' ')
+      .replace(/\u2264/g, '<=').replace(/\u2265/g, '>=').replace(/\u2248/g, '~').replace(/\u2260/g, '!=').replace(/\u2194/g, '<->').replace(/\u2212/g, '-').replace(/[\u2010\u2011\u2012]/g, '-')
       .replace(/[\u2192\u21D2]/g, '->')
       .replace(/[\u2190]/g, '<-')
       .replace(/[\u2713\u2714]/g, 'v')
@@ -129,8 +130,10 @@
       const lines = [];
       let line = [], lw = 0;
       doc.setFontSize(size);
-      for (const t of toks) {
+      for (let k = 0; k < toks.length; k++) {
+        const t = toks[k];
         doc.setFont(t.st[0], t.st[1]);
+        if (t.w.trim() && doc.getTextWidth(t.w) > width) { const bits = doc.splitTextToSize(t.w, width); if (bits.length > 1) { toks.splice(k, 1, ...bits.map((w) => ({ ...t, w }))); k--; continue; } }
         const wd = doc.getTextWidth(t.w);
         const blank = !t.w.trim();
         if (lw + wd > width && !blank && line.length) { lines.push(line); line = []; lw = 0; }
@@ -155,23 +158,43 @@
       y += gap;
     }
 
-    if (o.title && !/^\s*#\s+/.test(md)) {
+    const ACCENT = [79, 70, 229];
+    let blocks = MD().parse(md);
+    const title = o.title || (blocks[0] && blocks[0].t === 'h' && blocks[0].l === 1 ? MD().plain(blocks[0].runs) : '');
+    const h2 = blocks.filter((x) => x.t === 'h' && x.l === 2).length;
+    const book = h2 >= 4 && md.length > 6000; // long documents get a cover page and contents
+    const toc = [];
+    let tocPages = 0;
+    if (book) {
+      if (blocks[0] && blocks[0].t === 'h' && blocks[0].l === 1) blocks = blocks.slice(1);
+      doc.setFillColor(...ACCENT); doc.rect(0, 0, W, 12, 'F');
+      y = H * 0.32;
+      drawRuns([{ t: title, b: true }], { size: 32, lh: 1.2, gap: 14, color: [17, 24, 39] });
+      doc.setDrawColor(...ACCENT); doc.setLineWidth(3); doc.line(M, y, M + 70, y); doc.setLineWidth(0.5); y += 24;
+      drawRuns([{ t: [o.author, new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })].filter(Boolean).join('  |  ') }], { size: 11, color: [107, 114, 128] });
+      tocPages = Math.ceil(h2 / 30);
+      for (let i = 0; i < tocPages; i++) doc.addPage();
+      doc.addPage(); y = M;
+    } else if (o.title && !/^\s*#\s+/.test(md)) {
       drawRuns([{ t: o.title, b: true }], { size: 26, lh: 1.25, gap: 4, color: [17, 24, 39] });
       if (o.author) drawRuns([{ t: o.author }], { size: 11, color: [107, 114, 128], gap: 14 });
       else y += 10;
     }
-    const HS = [24, 18, 14.5, 12.5, 11.5, 10.5];
-    for (const b of MD().parse(md)) {
+    const HS = [24, 17, 13.5, 12, 11, 10.5];
+    for (const b of blocks) {
       if (b.t === 'h') {
         y += b.l <= 2 ? 10 : 6;
         ensure(HS[b.l - 1] * 2.6);
-        drawRuns(b.runs.map((r) => ({ ...r, b: true })), { size: HS[b.l - 1], lh: 1.3, gap: b.l === 1 ? 4 : 2, color: [17, 24, 39] });
+        if (b.l === 2) toc.push({ t: pdfSafe(MD().plain(b.runs)), page: doc.getNumberOfPages() });
+        drawRuns(b.runs.map((r) => ({ ...r, b: true })), { size: HS[b.l - 1], lh: 1.3, gap: b.l <= 2 ? 6 : 2, color: b.l === 2 ? ACCENT : [17, 24, 39] });
         if (b.l === 1) { doc.setDrawColor(209, 213, 219); doc.line(M, y, W - M, y); y += 10; }
       } else if (b.t === 'p') drawRuns(b.runs, { gap: 6 });
       else if (b.t === 'quote') {
         const y0 = y;
-        drawRuns(b.runs.map((r) => ({ ...r, i: true })), { x: M + 16, width: CW - 16, color: [75, 85, 99], gap: 6 });
-        doc.setDrawColor(156, 163, 175); doc.setLineWidth(2); doc.line(M + 4, y0, M + 4, y - 6); doc.setLineWidth(0.5);
+        const p0 = doc.getNumberOfPages();
+        drawRuns(b.runs, { x: M + 16, width: CW - 16, color: [55, 48, 120], gap: 8 });
+        const top = doc.getNumberOfPages() === p0 ? y0 : M;
+        doc.setDrawColor(...ACCENT); doc.setLineWidth(3); doc.line(M + 4, top, M + 4, y - 8); doc.setLineWidth(0.5);
       } else if (b.t === 'hr') { y += 4; ensure(10); doc.setDrawColor(209, 213, 219); doc.line(M, y, W - M, y); y += 12; }
       else if (b.t === 'code') {
         doc.setFont('courier', 'normal'); doc.setFontSize(8.8);
@@ -201,16 +224,30 @@
           head: [b.head.map((c) => pdfSafe(MD().plain(c)))],
           body: b.rows.map((r) => r.map((c) => pdfSafe(MD().plain(c)))),
           styles: { fontSize: 9, cellPadding: 5, textColor: [31, 41, 55], lineColor: [229, 231, 235], lineWidth: 0.5 },
-          headStyles: { fillColor: [31, 41, 55], textColor: 255 },
+          headStyles: { fillColor: ACCENT, textColor: 255 },
           alternateRowStyles: { fillColor: [249, 250, 251] },
         });
         y = doc.lastAutoTable.finalY + 14;
       }
     }
     const n = doc.getNumberOfPages();
-    for (let p = 1; p <= n; p++) {
+    if (book) {
+      toc.forEach((e, i) => {
+        const at = i % 30;
+        doc.setPage(2 + Math.floor(i / 30));
+        if (!at) { doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.setTextColor(17, 24, 39); doc.text('Contents', M, M + 14); }
+        const ty = M + 50 + at * 22;
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(31, 41, 55);
+        const label = doc.splitTextToSize(e.t, CW - 40)[0];
+        doc.text(label, M, ty); doc.text(String(e.page), W - M, ty, { align: 'right' });
+        doc.setDrawColor(229, 231, 235); doc.line(M, ty + 7, W - M, ty + 7);
+        doc.link(M, ty - 11, CW, 18, { pageNumber: e.page });
+      });
+    }
+    for (let p = book ? 2 : 1; p <= n; p++) {
       doc.setPage(p); doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(156, 163, 175);
       doc.text(`${p} / ${n}`, W / 2, H - 26, { align: 'center' });
+      if (book && p > 1 + tocPages) doc.text(pdfSafe(title).slice(0, 90), W - M, 30, { align: 'right' });
     }
     doc.setProperties({ title: o.title || '', author: o.author || 'Ollama Studio' });
     const blob = doc.output('blob');

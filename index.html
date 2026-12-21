@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/app.css?v=2.1.0">
+<link rel="stylesheet" href="css/app.css?v=3.0.0">
 </head>
 <body>
 <div id="app">
@@ -61,6 +61,7 @@
             <button id="attachBtn" class="iconbtn" title="Attach files" aria-label="Attach"><svg class="ic"><use href="#i-paperclip"/></svg></button>
             <input id="fileIn" type="file" multiple hidden>
             <select id="personaSel" title="Mode" aria-label="Mode"></select>
+            <select id="depthSel" title="How long and how researched" aria-label="Depth"><option value="">Depth: auto</option><option value="quick">Quick</option><option value="standard">Standard</option><option value="deep">Deep</option><option value="max">Max</option></select>
             <label class="chip toggle" title="Let the model call tools to create files"><input type="checkbox" id="tgAgent"><span>Agent</span></label>
             <label class="chip toggle" title="After finishing, re-inspect every file against your request and fix problems"><input type="checkbox" id="tgReview"><span>Self-review</span></label>
             <label class="chip toggle hide-xs" title="Show reasoning (thinking models only)"><input type="checkbox" id="tgThink"><span>Think</span></label>
@@ -144,21 +145,22 @@
   </defs>
 </svg>
 
-<script src="js/libs.js?v=2.1.0"></script>
-<script src="js/store.js?v=2.1.0"></script>
-<script src="js/data.js?v=2.1.0"></script>
-<script src="js/md.js?v=2.1.0"></script>
-<script src="js/builders.js?v=2.1.0"></script>
-<script src="js/verify.js?v=2.1.0"></script>
-<script src="js/tools.js?v=2.1.0"></script>
-<script src="js/tools2.js?v=2.1.0"></script>
-<script src="js/quick.js?v=2.1.0"></script>
-<script src="js/ollama.js?v=2.1.0"></script>
-<script src="js/agent.js?v=2.1.0"></script>
-<script src="js/subagent.js?v=2.1.0"></script>
-<script src="js/setup.js?v=2.1.0"></script>
-<script src="js/viewer.js?v=2.1.0"></script>
-<script src="js/app.js?v=2.1.0"></script>
+<script src="js/libs.js?v=3.0.0"></script>
+<script src="js/store.js?v=3.0.0"></script>
+<script src="js/data.js?v=3.0.0"></script>
+<script src="js/md.js?v=3.0.0"></script>
+<script src="js/builders.js?v=3.0.0"></script>
+<script src="js/verify.js?v=3.0.0"></script>
+<script src="js/tools.js?v=3.0.0"></script>
+<script src="js/tools2.js?v=3.0.0"></script>
+<script src="js/research.js?v=3.0.0"></script>
+<script src="js/pipeline.js?v=3.0.0"></script>
+<script src="js/ollama.js?v=3.0.0"></script>
+<script src="js/agent.js?v=3.0.0"></script>
+<script src="js/subagent.js?v=3.0.0"></script>
+<script src="js/setup.js?v=3.0.0"></script>
+<script src="js/viewer.js?v=3.0.0"></script>
+<script src="js/app.js?v=3.0.0"></script>
 
 <script>
 /* If any script failed to load (offline, stale cache, blocked CDN), say so instead of showing a dead page. */

@@ -265,6 +265,7 @@
     const calls = [];
     let invalid = 0;
     let rest = text;
+    if (!names || names.includes('write_file')) rest = rest.replace(/<file path="([^"\n]+)">\n?([\s\S]*?)\n?<\/file>/g, (m, path, content) => { calls.push({ function: { name: 'write_file', arguments: { path, content } } }); return ''; });
     rest = rest.replace(/<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)/g, (m, body) => {
       const c = toCall(tryParse(body), names);
       if (c) { calls.push(c); return ''; }

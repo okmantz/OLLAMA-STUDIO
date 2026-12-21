@@ -4,8 +4,8 @@
    - CDN libraries / fonts (version-pinned URLs): cache-first, including opaque <script> responses,
      so the app works offline after first use.
    - Ollama / image-backend requests are never touched. */
-const CACHE = 'ollama-studio-v2.1.0';
-const SHELL = ['./', 'index.html', 'css/app.css', 'js/libs.js', 'js/store.js', 'js/data.js', 'js/md.js', 'js/builders.js', 'js/verify.js', 'js/tools.js', 'js/tools2.js', 'js/quick.js', 'js/ollama.js', 'js/agent.js', 'js/subagent.js', 'js/setup.js', 'js/viewer.js', 'js/app.js', 'manifest.webmanifest', 'icons/icon.svg'];
+const CACHE = 'ollama-studio-v3.0.0';
+const SHELL = ['./', 'index.html', 'css/app.css', 'js/libs.js', 'js/store.js', 'js/data.js', 'js/md.js', 'js/builders.js', 'js/verify.js', 'js/tools.js', 'js/tools2.js', 'js/research.js', 'js/pipeline.js', 'js/ollama.js', 'js/agent.js', 'js/subagent.js', 'js/setup.js', 'js/viewer.js', 'js/app.js', 'manifest.webmanifest', 'icons/icon.svg'];
 const CDN_HOST = /(^|\.)(jsdelivr\.net|unpkg\.com|gstatic\.com|googleapis\.com)$/;
 
 self.addEventListener('install', (e) => {

@@ -14,7 +14,7 @@
   /* ---------------- settings ---------------- */
   const DEFAULTS = {
     v: 3, baseUrl: 'http://localhost:11434', model: '', temperature: 0.4, numCtx: 16384, numPredict: 8192, maxSteps: 24,
-    quickMode: true, smartTools: true, warmup: true, parallel: 1, stallSec: 120,
+    quickMode: true, depth: '', autoResearch: true, smartTools: true, warmup: true, parallel: 1, stallSec: 120,
     toolMode: 'auto', think: false, selfReview: true, agentMode: true, reviewModel: '', systemExtra: '', persona: 'auto',
     keepAlive: '30m', theme: 'dark', image: { backend: 'none', url: 'http://localhost:7860', model: '', key: '' },
     memoryOn: true, memoryAgentWrite: true, webAccess: true, webProxy: false, subAgents: true, subMaxSteps: 10,
@@ -230,10 +230,10 @@
     if (!S.model || state.conn !== 'ok') { b.textContent = ''; return; }
     const caps = await client.show(S.model);
     state.caps = caps;
-    const text = S.toolMode === 'prompt' || caps.tools === false;
-    b.textContent = !S.agentMode ? 'chat only' : text ? 'text tools' : 'native tools';
+    const text = S.toolMode !== 'native' || caps.tools === false;
+    b.textContent = !S.agentMode ? 'chat only' : text ? 'streaming' : 'native tools';
     b.className = 'badge' + (!text && S.agentMode ? ' good' : '');
-    b.title = text ? 'This model has no native tool support: tool calls are parsed from text (works with most models).' : 'Native Ollama tool calling';
+    b.title = text ? 'Everything streams as it is written. Works with any model.' : 'Native Ollama tool calling (nothing streams while a tool call is written)';
   }
 
   /* ---------------- chats ---------------- */
@@ -359,7 +359,7 @@
   const TOOL_LABEL = { update_plan: ['list', 'Plan'], create_document: ['doc', 'Create document'], create_spreadsheet: ['table', 'Create spreadsheet'], create_presentation: ['slides', 'Create presentation'], create_archive: ['zip', 'Create archive'], create_code_project: ['code', 'Create code project'], create_image: ['image', 'Create image'], create_chart: ['image', 'Create chart'], write_file: ['file', 'Write file'], read_file: ['eye', 'Read file'], edit_file: ['pencil', 'Edit file'], inspect_file: ['search', 'Inspect file'], organize_files: ['folder', 'Organize files'], search_files: ['search', 'Search files'], convert_file: ['refresh', 'Convert file'], run_javascript: ['code', 'Run JavaScript'], run_python: ['code', 'Run Python'], deliver: ['check', 'Deliver'], create_video: ['video', 'Create video'], create_website: ['site', 'Create website'], web_fetch: ['globe', 'Read web page'], web_search: ['globe', 'Search the web'], memory_save: ['brain', 'Save to memory'], memory_search: ['brain', 'Search memory'], memory_forget: ['brain', 'Forget'], delegate: ['users', 'Sub-agent'] };
 
   function cleanText(t) {
-    return String(t || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, '').trim();
+    return String(t || '').replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, '').replace(/<file path=[\s\S]*?(<\/file>|$)/g, '').trim();
   }
   const SUGGEST = [
     { i: 'zip', t: 'Business plan package', p: 'Create a complete business plan for a transportation brokerage. Include an executive summary, market analysis, marketing strategy, a 3-year financial projection spreadsheet with formulas, and a 12-month implementation plan. Package everything into a ZIP.' },
@@ -427,7 +427,7 @@
     let h = '';
     const hasTools = m.blocks.some((b) => b.type === 'tool');
     if (running || (hasTools && m.phases && m.phases.length > 1 && !m.done)) h += phaseBar(m, running);
-    if (running && m.draft) h += `<div class="draft"><div class="dh"><span class="spin"></span><b>Writing your document</b><em>${(m.draft.words || 0).toLocaleString()} words</em></div><pre>${esc(String(m.draft.text || '').slice(-1200))}</pre></div>`;
+    if (running && m.draft) h += `<div class="draft"><div class="dh"><span class="spin"></span><b>${esc(m.draft.label || 'Writing')}</b><em>${(m.draft.words || 0).toLocaleString()} words</em></div><pre>${esc(String(m.draft.text || '').slice(-1200))}</pre></div>`;
     let group = [];
     const flush = () => {
       if (!group.length) return;
@@ -521,7 +521,7 @@
       case 'file': if (!m.files.includes(ev.path)) m.files.push(ev.path); m.fileMeta[ev.path] = { size: ev.size, v: slimV(ev.verification) }; OS.store._emit(); break;
       case 'phase': { m.phase = ev.phase; const n = ev.phase === 'review' ? 'improve' : ev.phase; if (!m.phases.includes(n)) m.phases.push(n); break; }
       case 'status': m.status = ev.text; break;
-      case 'draft': m.draft = { text: ev.text, words: ev.words }; break;
+      case 'draft': m.draft = { text: ev.text, words: ev.words, label: ev.label }; break;
       case 'draft-clear': delete m.draft; break;
       case 'deliver': delete m.draft; m.deliver = { summary: ev.summary, files: ev.files }; break;
       case 'usage': m.tokens = (m.tokens || 0) + (ev.out || 0); break;
@@ -537,7 +537,7 @@
     }
     if (ev.type === 'draft') {
       const box = $(`.msg[data-i="${i}"] .draft`);
-      if (box) { $('pre', box).textContent = String(m.draft.text || '').slice(-1200); $('em', box).textContent = (m.draft.words || 0).toLocaleString() + ' words'; const pre = $('pre', box); pre.scrollTop = pre.scrollHeight; const st = $(`.msg[data-i="${i}"] .phases .st`); if (st && m.status) st.textContent = m.status; return; }
+      if (box) { $('pre', box).textContent = String(m.draft.text || '').slice(-1200); $('em', box).textContent = (m.draft.words || 0).toLocaleString() + ' words'; $('b', box).textContent = m.draft.label || 'Writing'; const pre = $('pre', box); pre.scrollTop = pre.scrollHeight; const st = $(`.msg[data-i="${i}"] .phases .st`); if (st && m.status) st.textContent = m.status; return; }
     }
     scheduleUpdate();
   }
@@ -798,13 +798,14 @@
       <div class="row2">${inp('temperature', 'Temperature', 'number', 'step="0.05" min="0" max="2"', 'Lower = more precise and consistent (0.2–0.5 recommended for files).')}
       <div class="field"><label>Context window (tokens)</label><select data-s="numCtx">${[4096, 8192, 16384, 32768, 65536, 131072].map((n) => `<option value="${n}"${+S.numCtx === n ? ' selected' : ''}>${n.toLocaleString()}</option>`).join('')}</select><small>Bigger lets the agent hold more files in mind but uses more RAM. If a model fails to load, lower this.</small></div></div>
       <div class="row2">${inp('maxSteps', 'Max agent steps per request', 'number', 'min="1" max="80"')}${inp('numPredict', 'Max tokens per reply', 'number', 'min="256"', '8192 is a good cap. -1 means unlimited, which lets a looping model write for hours.')}</div>
-      <div class="row2"><div class="field"><label>Tool calling</label><select data-s="toolMode"><option value="auto"${S.toolMode === 'auto' ? ' selected' : ''}>Auto (native, falls back to text)</option><option value="native"${S.toolMode === 'native' ? ' selected' : ''}>Native only</option><option value="prompt"${S.toolMode === 'prompt' ? ' selected' : ''}>Text mode (works with any model)</option></select><small>Text mode teaches the model a &lt;tool_call&gt; format, so models without native tool support still work.</small></div>${inp('keepAlive', 'Keep model loaded', 'text', '', 'e.g. 30m, 1h, -1')}</div>
+      <div class="row2"><div class="field"><label>Tool calling</label><select data-s="toolMode"><option value="auto"${S.toolMode === 'auto' ? ' selected' : ''}>Auto (streaming, recommended)</option><option value="native"${S.toolMode === 'native' ? ' selected' : ''}>Native only</option><option value="prompt"${S.toolMode === 'prompt' ? ' selected' : ''}>Text mode (works with any model)</option></select><small>Text mode teaches the model a &lt;tool_call&gt; format, so models without native tool support still work.</small></div>${inp('keepAlive', 'Keep model loaded', 'text', '', 'e.g. 30m, 1h, -1')}</div>
       ${sw('think', 'Show reasoning', 'For thinking-capable models: stream their reasoning in a collapsible block.')}
       <div class="note"><b>Choosing a model.</b> Pick one tagged <b>tools</b> on ollama.com for the best file-building results. Bigger models produce noticeably better documents, spreadsheets and code. What a model will or won't do is decided by the model itself — this app adds no filters on top.</div>`;
     if (t === 'agent') return `
       <div class="field"><label>Default mode</label><select data-s="persona">${Object.entries(OS.agent.PERSONAS).map(([k, v]) => `<option value="${k}"${S.persona === k ? ' selected' : ''}>${v.name}</option>`).join('')}</select><small>Tunes the agent's focus: Writer, Analyst, Developer or Designer.</small></div>
       <div class="note"><b>Speed.</b> These make runs much faster. Leave them on unless you're debugging.</div>
-      ${sw('quickMode', 'Quick mode for simple documents', 'A request like “make a PDF about …” is written in one streamed pass (no tool schemas, live progress) and built locally. Anything bigger uses the full agent.')}
+      ${sw('quickMode', 'Staged builder (recommended)', 'Documents, slides, spreadsheets, projects and zips are researched, outlined and written piece by piece with live progress. Turn off to hand every request to the tool-calling agent.')}
+      ${sw('autoResearch', 'Research before writing', 'Search Wikipedia, Stack Exchange, GitHub and Crossref (plus the open web if "Read any web page" is on) and cite what was used.')}
       ${sw('smartTools', 'Smart tool selection', 'Only show the model the tools a request can plausibly need. Fewer tool definitions = a much smaller prompt = faster steps on local hardware.')}
       ${sw('warmup', 'Pre-load the model', 'Load the selected model into memory in the background (when you open the app, switch models or click the message box) so your first request doesn’t wait for it.')}
       <div class="row2">${inp('parallel', 'Parallel model requests', 'number', 'min="1" max="8"', 'How many chats may use the model at the same moment. Keep 1 unless Ollama runs with OLLAMA_NUM_PARALLEL; extra chats wait their turn and nothing is lost.')}${inp('stallSec', 'Give up after (seconds of silence)', 'number', 'min="30" max="1800"', 'If the model goes silent mid-answer this long, the step is stopped with a clear message instead of hanging forever.')}</div>
@@ -814,7 +815,7 @@
       ${sw('subAgents', 'Sub-agents (outsourcing)', 'The lead agent can hand self-contained jobs to specialist workers (researcher, coder, writer, designer, analyst, reviewer) — even on a different installed model.')}
       ${inp('subMaxSteps', 'Max steps per sub-agent', 'number', 'min="3" max="30"')}
       ${sw('webAccess', 'Web tools', 'Allow web_search and web_fetch. CORS-friendly sources (Wikipedia, APIs, GitHub raw) work directly.')}
-      ${sw('webProxy', 'Read any web page (via public CORS proxy)', 'Most sites block direct reads from a browser. Turning this on routes the URLs the agent fetches through a third-party proxy (corsproxy.io / allorigins.win) and enables full web search. Off by default; only the URLs are shared, not your files.')}
+      ${sw('webProxy', 'Read any web page (via public reader/proxy)', 'Most sites block direct reads from a browser. Turning this on sends the addresses and search queries to third-party services (r.jina.ai, then allorigins.win or corsproxy.io) and adds open-web search. Off by default; your files are not sent.')}
       <div class="field"><label>Reviewer model (optional)</label><select data-s="reviewModel">${modelOptions(S.reviewModel, 'Same as main model')}</select><small>Use a larger model here to double-check the work of a faster one.</small></div>
       <div class="field"><label>Your standing instructions</label><textarea data-s="systemExtra" placeholder="e.g. Always write in a direct, no-fluff style. Use USD. My company is …">${esc(S.systemExtra)}</textarea><small>Added to the system prompt on every request. This is where you set tone, defaults and house rules.</small></div>
       <details><summary class="muted" style="cursor:pointer;font-size:13px">View the built-in agent prompt</summary><pre class="code wrap" style="background:var(--bg2);border-radius:12px;margin-top:8px;max-height:260px">${esc(OS.agent.BASE_PROMPT)}</pre></details>`;
@@ -915,6 +916,7 @@
     const p = $('#personaSel');
     if (!p.options.length) p.innerHTML = Object.entries(OS.agent.PERSONAS).map(([k, v]) => `<option value="${k}">${v.name}</option>`).join('');
     p.value = S.persona;
+    $('#depthSel').value = S.depth || '';
   }
 
   /* ---------------- memory UI ---------------- */
@@ -1122,6 +1124,7 @@
   $('#fileIn').onchange = (e) => { const f = [...e.target.files]; const att = e.target.dataset.mode !== 'ws'; e.target.value = ''; if (f.length) ingest(f, att); };
   $('#modelSel').onchange = (e) => { S.model = e.target.value; saveSettings(); updateBadge(); warmModel(); };
   $('#personaSel').onchange = (e) => { S.persona = e.target.value; saveSettings(); };
+  $('#depthSel').onchange = (e) => { S.depth = e.target.value; saveSettings(); };
   $('#tgAgent').onchange = (e) => { S.agentMode = e.target.checked; saveSettings(); updateBadge(); };
   $('#tgReview').onchange = (e) => { S.selfReview = e.target.checked; saveSettings(); };
   $('#tgThink').onchange = (e) => { S.think = e.target.checked; saveSettings(); };

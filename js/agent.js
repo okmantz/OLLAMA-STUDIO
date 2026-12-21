@@ -32,7 +32,7 @@ QUALITY RULES
 
 SPEED RULES (the user is waiting)
 - Do not deliberate at length or restate the request. For a single deliverable, call the create_* tool immediately with the finished content, then deliver.
-- Size the work to the request: a simple ask ("a PDF about X") is 1–2 pages, not a book. Only go long when the user asks for depth.
+- Be thorough: deliverables should be detailed, specific and well structured, never a thin outline.
 - Do not call update_plan, inspect_file or read_file for small one-file jobs; the create tool already verifies its output.
 - Never repeat a call that already succeeded.`;
 
@@ -50,6 +50,10 @@ TOOL CALLING FORMAT (text mode)
 You can call tools. To call one, output exactly:
 <tool_call>{"name": "tool_name", "arguments": {"arg": "value"}}</tool_call>
 You may output several <tool_call> blocks in one reply. Then STOP and wait: the results come back in the next message inside <tool_response> tags. Arguments must be valid JSON (escape newlines in strings as \\n and quotes as \\"). Do not describe a tool call in prose — emit it.
+To save a text file, you may instead write it without any escaping as:
+<file path="outputs/name.ext">
+full file content
+</file>
 AVAILABLE TOOLS (JSON schema):
 ${JSON.stringify(tools.map((t) => t.function))}`;
 
@@ -82,7 +86,7 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
     for (let i = 0; i < cut; i++) {
       const m = out[i];
       if (m.role === 'assistant' && m.tool_calls) m.tool_calls = compactArgs(m.tool_calls);
-      if (m.role === 'tool' && m.content.length > 500) m.content = m.content.slice(0, 450) + '…[truncated]';
+      if (m.role === 'tool' && i < cut && m.content.length > 500) m.content = m.content.slice(0, 450) + '…[truncated]';
       if (m.role === 'user' && typeof m.content === 'string' && m.content.startsWith('<tool_response') && m.content.length > 700) m.content = m.content.slice(0, 650) + '…[truncated]</tool_response>';
     }
     let t = total();
@@ -166,7 +170,7 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
   /**
    * run({chat, text, images, settings, signal, emit, client})
    * chat.messages holds Ollama-format history (no system message).
-   * Simple document requests take the quick lane (js/quick.js); everything else uses the full agent loop.
+   * Building requests and plain chat go to js/pipeline.js; edits, images, video and file chores use this agent loop.
    */
   async function run({ chat, text, images, settings: s, signal, emit, client }) {
     const files = new Set();
@@ -187,24 +191,17 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
     const caps = await client.show(model);
     const hasAtts = /\[Attached files saved in the workspace/.test(text);
 
-    // ---- quick lane: one streamed call, no tool schemas ----
-    if (OS.quick && (!images || !images.length) && OS.quick.detect(text, { hasAtts, chat, s })) {
-      try { return await OS.quick.run({ chat, text, settings: s, signal, emit, client, caps }); }
-      catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        if (!(e instanceof OS.quick.QuickFail) && (e && (e.name === 'NetError' || e.status === 404))) throw e;
-        emit({ type: 'draft-clear' });
-        emit({ type: 'toast', text: 'Quick mode could not finish (' + String((e && e.message) || e).slice(0, 80) + ') — switching to the full agent.' });
-        emit({ type: 'status', text: 'Switching to the full agent…' });
-      }
-    }
+    // ---- artifact engine: documents, decks, sheets, projects, zips and chat are streamed piece by piece ----
+    const plan = OS.pipeline.route(text, { hasAtts, chat, s });
+    if (plan) return OS.pipeline.run({ plan, chat, text, images, settings: s, signal, emit, client, caps });
 
-    let mode = s.toolMode === 'prompt' ? 'prompt' : s.toolMode === 'native' ? 'native' : caps.tools === false ? 'prompt' : 'native';
+    // Text-mode tool calls stream as they're written. Ollama sends nothing while a native tool call is
+    // being written, which looks frozen and trips the stall timer, so native is opt-in.
+    let mode = s.toolMode === 'native' && caps.tools !== false ? 'native' : 'prompt';
     const canThink = caps.thinking === true && s.think;
     const useTools = s.agentMode !== false;
     if (images && images.length && caps.vision === false) { emit({ type: 'toast', text: model + ' has no vision support — images were saved but not shown to the model.' }); images = []; }
 
-    const histLenBeforeTurn = chat.messages.length;
     const userMsg = { role: 'user', content: text };
     if (images && images.length) userMsg.images = images;
     chat.messages.push(userMsg);
@@ -349,11 +346,11 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
           results.push({ name, res });
         }
         for (const { name, res } of results) {
-          const payload = compactResult(res);
+          const payload = compactResult(res, limitFor(name, numCtx));
           if (mode === 'native') chat.messages.push({ role: 'tool', tool_name: name, content: payload });
         }
         if (badCalls) chat.messages.push({ role: 'user', content: `Note: ${badCalls} of your <tool_call> blocks were malformed JSON and were skipped. Re-send them as strict JSON (escape quotes and newlines inside strings).` });
-        if (mode === 'prompt') chat.messages.push({ role: 'user', content: results.map(({ name, res }) => `<tool_response name="${name}">${compactResult(res)}</tool_response>`).join('\n') + '\nContinue. When all deliverables are created and checked, call deliver.' });
+        if (mode === 'prompt') chat.messages.push({ role: 'user', content: results.map(({ name, res }) => `<tool_response name="${name}">${compactResult(res, limitFor(name, numCtx))}</tool_response>`).join('\n') + '\nContinue. When all deliverables are created and checked, call deliver.' });
         if (deliverCalled) return;
         // Every deliverable this run was asked for exists and verified clean: don't pay for another model round trip just to say so.
         if (label === 'main' && files.size && results.length && results.every(({ name, res }) => /^create_(document|spreadsheet|presentation|chart|image|archive)$/.test(name) && res && res.ok !== false && !(res.verification && res.verification.warnings && res.verification.warnings.length)) && toolRuns === results.length && routed && routed.cats === 1 && !/\b(and|also|plus|then|as well|both|with)\b/i.test(text) && files.size <= 2) {
@@ -368,28 +365,7 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
       emit({ type: 'toast', text: 'Reached the step limit for this run.' });
     }
 
-    try {
-      await loop(s.maxSteps || 24, 'main');
-    } catch (e) {
-      /* Defense-in-depth: a model can go completely silent generating a large create_document
-         argument inside a native tool call (nothing streams until the whole call is assembled),
-         which trips the stall timer even though quick-mode routing missed this request. If that
-         happens on the very first step — before any tool ran or anything was delivered — and the
-         request reads like a plain "write me a PDF/Word/Markdown/text doc" ask, retry once through
-         the quick lane (plain streamed text, no tool schemas) instead of failing outright. */
-      const looksLikePlainDoc = OS.quick && s.quickMode !== false
-        && /\b(pdf|docx|\.md\b|markdown|\.txt\b|plain[- ]?text|text file)\b/i.test(text)
-        && /\b(create|make|build|generate|write|draft|produce|prepare|compose|put together|give me|i need|i want|can you|could you|please)\b/i.test(text)
-        && String(text || '').trim().length <= 1400 && !(images && images.length);
-      if (e && e.name === 'StallError' && totalSteps <= 1 && toolRuns === 0 && !deliverCalled && looksLikePlainDoc) {
-        chat.messages.length = histLenBeforeTurn; // drop this turn's partial (failed) attempt, keep prior history
-        emit({ type: 'draft-clear' });
-        emit({ type: 'toast', text: "The model went silent building that in one tool call — retrying as a plain streamed document instead." });
-        emit({ type: 'status', text: 'Switching to quick mode…' });
-        return await OS.quick.run({ chat, text, settings: s, signal, emit, client, caps });
-      }
-      throw e;
-    }
+    await loop(s.maxSteps || 24, 'main');
 
     // Self-review pass: a second look at the finished files against the original request. Skipped for small jobs, where it only costs time.
     const substantial = files.size >= 2 || toolRuns >= 5 || text.length > 500;
@@ -406,11 +382,13 @@ ${JSON.stringify(tools.map((t) => t.function))}`;
   }
 
   function safeParse(s) { try { return JSON.parse(s); } catch (e) { return OS.ollama.repairJson ? (() => { try { return JSON.parse(OS.ollama.repairJson(s)); } catch (e2) { return {}; } })() : {}; } }
-  function compactResult(r) {
+  /* Reading tools must hand back real content; a fixed 3.5k cap meant attachments were barely seen. */
+  const limitFor = (name, numCtx) => (/^(read_file|web_fetch|web_search|delegate|run_python|run_javascript)$/.test(name) ? Math.max(3500, Math.min(16000, Math.round(numCtx * 0.9))) : 3500);
+  function compactResult(r, limit = 3500) {
     const o = { ...r };
     delete o.details;
     let s = JSON.stringify(o);
-    if (s.length > 3500) s = s.slice(0, 3400) + '…[truncated]"}';
+    if (s.length > limit) s = s.slice(0, limit - 100) + '…[truncated]"}';
     return s;
   }
 

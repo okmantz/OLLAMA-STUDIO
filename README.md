@@ -4,6 +4,13 @@ A static web frontend that turns your local Ollama models into an autonomous age
 
 Everything runs in your browser. There is no backend, so it works on GitHub Pages.
 
+## What's new in 2.1 (speed + background chats)
+- **Chats run in the background.** Start a task, then open another chat, start a new one, search, or rename. The first keeps working (spinner in the sidebar, a ✓ toast when it finishes). Type while a chat is busy and your message is **queued** behind the current task. Stopping or deleting a chat only affects that chat.
+- **Quick mode.** A simple request like "make a PDF about X" is written in **one streamed pass** with a tiny prompt, shows the text as it's written, and is built locally. It no longer sends ~20 tool definitions or hides the whole document inside a tool call. It falls back to the full agent automatically if anything goes wrong.
+- **No more silent hangs.** Every model call has a first-token timeout and a stall timeout (Settings → Agent → Speed), runaway repetition is detected and cut off, and replies are capped at 8192 tokens by default (unlimited was the cause of "days").
+- **Smarter agent.** Only the tools a request can need are offered (smaller prompt, faster steps), the model is pre-loaded in the background, self-review only runs for bigger jobs, and one-file jobs finish without an extra model round trip.
+- **Parallel model requests** (Settings → Agent → Speed): leave at 1 unless Ollama runs with `OLLAMA_NUM_PARALLEL`; extra chats simply wait their turn.
+
 ## Deploy (GitHub Pages, main root)
 1. Put every file from this folder at the **root** of the repo, including `.nojekyll`.
 2. Repo → Settings → Pages → Source: *Deploy from a branch* → `main` / `/ (root)`.

@@ -16,7 +16,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/app.css?v=2.0.0">
+<link rel="stylesheet" href="css/app.css?v=2.1.0">
 </head>
 <body>
 <div id="app">
@@ -53,6 +53,7 @@
     <footer id="composerWrap">
       <div id="dropHint">Drop files to attach</div>
       <div id="composer">
+        <div id="queueTray"></div>
         <div id="attTray"></div>
         <textarea id="input" rows="1" placeholder="Describe what you want to create…" enterkeyhint="send" autocomplete="off"></textarea>
         <div class="crow">
@@ -66,6 +67,7 @@
           </div>
           <div class="send">
             <span id="statusLine"></span>
+            <button id="stopBtn" class="linkbtn" hidden title="Stop this chat's current task">Stop</button>
             <button id="sendBtn" class="sendbtn" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button>
           </div>
         </div>
@@ -142,20 +144,21 @@
   </defs>
 </svg>
 
-<script src="js/libs.js?v=2.0.0"></script>
-<script src="js/store.js?v=2.0.0"></script>
-<script src="js/data.js?v=2.0.0"></script>
-<script src="js/md.js?v=2.0.0"></script>
-<script src="js/builders.js?v=2.0.0"></script>
-<script src="js/verify.js?v=2.0.0"></script>
-<script src="js/tools.js?v=2.0.0"></script>
-<script src="js/tools2.js?v=2.0.0"></script>
-<script src="js/ollama.js?v=2.0.0"></script>
-<script src="js/agent.js?v=2.0.0"></script>
-<script src="js/subagent.js?v=2.0.0"></script>
-<script src="js/setup.js?v=2.0.0"></script>
-<script src="js/viewer.js?v=2.0.0"></script>
-<script src="js/app.js?v=2.0.0"></script>
+<script src="js/libs.js?v=2.1.0"></script>
+<script src="js/store.js?v=2.1.0"></script>
+<script src="js/data.js?v=2.1.0"></script>
+<script src="js/md.js?v=2.1.0"></script>
+<script src="js/builders.js?v=2.1.0"></script>
+<script src="js/verify.js?v=2.1.0"></script>
+<script src="js/tools.js?v=2.1.0"></script>
+<script src="js/tools2.js?v=2.1.0"></script>
+<script src="js/quick.js?v=2.1.0"></script>
+<script src="js/ollama.js?v=2.1.0"></script>
+<script src="js/agent.js?v=2.1.0"></script>
+<script src="js/subagent.js?v=2.1.0"></script>
+<script src="js/setup.js?v=2.1.0"></script>
+<script src="js/viewer.js?v=2.1.0"></script>
+<script src="js/app.js?v=2.1.0"></script>
 
 <script>
 /* If any script failed to load (offline, stale cache, blocked CDN), say so instead of showing a dead page. */

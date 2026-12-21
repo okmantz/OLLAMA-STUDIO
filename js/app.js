@@ -13,7 +13,8 @@
 
   /* ---------------- settings ---------------- */
   const DEFAULTS = {
-    baseUrl: 'http://localhost:11434', model: '', temperature: 0.4, numCtx: 16384, numPredict: -1, maxSteps: 24,
+    v: 3, baseUrl: 'http://localhost:11434', model: '', temperature: 0.4, numCtx: 16384, numPredict: 8192, maxSteps: 24,
+    quickMode: true, smartTools: true, warmup: true, parallel: 1, stallSec: 120,
     toolMode: 'auto', think: false, selfReview: true, agentMode: true, reviewModel: '', systemExtra: '', persona: 'auto',
     keepAlive: '30m', theme: 'dark', image: { backend: 'none', url: 'http://localhost:7860', model: '', key: '' },
     memoryOn: true, memoryAgentWrite: true, webAccess: true, webProxy: false, subAgents: true, subMaxSteps: 10,
@@ -23,6 +24,8 @@
       const j = JSON.parse(localStorage.getItem('os.settings') || '{}');
       const o = { ...DEFAULTS, ...j, image: { ...DEFAULTS.image, ...(j.image || {}) } };
       if (!String(o.baseUrl || '').trim()) o.baseUrl = DEFAULTS.baseUrl;
+      // v3: an unlimited reply length let a runaway model write for hours. Cap it unless the user chose a number.
+      if ((j.v || 0) < 3) { if (!(j.numPredict > 0)) o.numPredict = DEFAULTS.numPredict; o.v = 3; }
       return o;
     } catch (e) { return JSON.parse(JSON.stringify(DEFAULTS)); }
   }
@@ -30,7 +33,15 @@
   const saveSettings = () => { try { localStorage.setItem('os.settings', JSON.stringify(S)); } catch (e) {} };
   const client = new OS.ollama.Client(() => S);
 
-  const state = { chat: null, chats: [], busy: false, abort: null, models: [], conn: 'unknown', diag: null, pulls: new Map(), atts: [], files: [], open: new Set(['outputs', 'uploads']), preview: null, caps: {}, filter: '', chatFilter: '', mem: [], editingChat: null };
+  const state = { chat: null, chats: [], models: [], unread: new Set(), conn: 'unknown', diag: null, pulls: new Map(), atts: [], files: [], open: new Set(['outputs', 'uploads']), preview: null, caps: {}, filter: '', chatFilter: '', mem: [], editingChat: null };
+
+  /* Every chat can run on its own, in the background. runs: chatId -> { chat, msg, ac, queue, deleted }.
+     state.busy is "is the chat I'm looking at running?"; anyBusy() is "is anything running?". */
+  const runs = new Map();
+  const isRunning = (c) => !!(c && runs.has(c.id));
+  const anyBusy = () => { for (const r of runs.values()) if (!r.starting) return true; return false; };
+  const viewRun = () => (state.chat ? runs.get(state.chat.id) || null : null);
+  Object.defineProperty(state, 'busy', { get: () => isRunning(state.chat) });
 
   /* ---------------- helpers ---------------- */
   function toast(text, ms = 3600, action) {
@@ -114,6 +125,7 @@
       setConn('ok', ms.length ? `Ollama · ${ms.length} model${ms.length > 1 ? 's' : ''}` : 'Ollama · no models yet');
       renderModelSel();
       updateBadge();
+      warmModel();
       return true;
     } catch (e) {
       state.models = [];
@@ -126,7 +138,7 @@
   /* The one place that works out whether (and why not) Ollama is reachable. Concurrent calls share one probe. */
   let connBusy = null, watchT = 0;
   function checkConn() {
-    if (state.busy) return Promise.resolve(state.conn === 'ok');
+    if (anyBusy()) return Promise.resolve(state.conn === 'ok');
     if (connBusy) return connBusy;
     connBusy = (async () => {
       const prev = state.conn;
@@ -152,7 +164,7 @@
     let n = 0;
     // Disconnected: re-check every ~2.5s. Connected: quietly verify every ~15s so a closed Ollama is noticed.
     watchT = setInterval(() => {
-      if (document.hidden || state.busy) return;
+      if (document.hidden || anyBusy()) return;
       n++;
       if (state.conn !== 'ok') checkConn();
       else if (n % 6 === 0) refreshModels();
@@ -208,6 +220,11 @@
     const list = state.models.length ? state.models.map((m) => m.name) : S.model ? [S.model] : [];
     sel.innerHTML = list.length ? list.map((n) => `<option value="${esc(n)}"${n === S.model ? ' selected' : ''}>${esc(n)}</option>`).join('') : '<option value="">No model</option>';
   }
+  /* Load the model into memory in the background so the first request doesn't pay for it. */
+  function warmModel() {
+    if (S.warmup === false || state.conn !== 'ok' || !S.model || !state.models.some((m) => m.name === S.model)) return;
+    client.warm(S.model, S.numCtx || 16384, S.keepAlive).catch(() => {});
+  }
   async function updateBadge() {
     const b = $('#modeBadge');
     if (!S.model || state.conn !== 'ok') { b.textContent = ''; return; }
@@ -220,36 +237,43 @@
   }
 
   /* ---------------- chats ---------------- */
+  const blankChat = () => ({ id: uid(), title: 'New chat', created: Date.now(), updated: Date.now(), messages: [], ui: [] });
   function newChat() {
-    if (state.busy) return toast('Wait for the current run to finish, or press stop.');
-    state.chat = { id: uid(), title: 'New chat', created: Date.now(), updated: Date.now(), messages: [], ui: [] };
+    const c = state.chat;
+    if (!(c && !c.ui.length && !c.messages.length)) state.chat = blankChat(); // a running chat keeps going in the background
     renderAll();
+    syncBusyUI();
     closeSide();
     $('#input').focus();
   }
   async function openChat(id) {
-    if (state.busy) return toast('Wait for the current run to finish, or press stop.');
-    const c = await OS.store.getChat(id);
+    const live = runs.get(id); // a chat that is still working: show the live object, never a stale saved copy
+    const c = live ? live.chat : await OS.store.getChat(id);
     if (!c) return;
-    c.ui.forEach((m) => { if (m.role === 'assistant' && !m.done) { m.done = true; m.error = m.error || 'Interrupted (page was closed).'; } });
+    if (!live) c.ui.forEach((m) => { if (m.role === 'assistant' && !m.done) { m.done = true; m.error = m.error || 'Interrupted (page was closed).'; } });
     state.chat = c;
+    state.unread.delete(id);
     renderAll();
+    syncBusyUI();
     closeSide();
   }
   /* Quiet save (used by autosave during long runs): no sidebar re-render. */
-  async function saveNow() {
-    const c = state.chat;
+  async function saveNow(chat = state.chat) {
+    const c = chat;
     if (!c || !c.ui.length) return true;
+    const r = runs.get(c.id);
+    if (r && r.deleted) return true;
+    c.updated = Date.now();
     try { await OS.store.saveChat(JSON.parse(JSON.stringify(c))); return true; } catch (e) { logErr('save', e); return false; }
   }
-  async function persist() {
-    const c = state.chat;
+  async function persist(chat = state.chat) {
+    const c = chat;
     if (!c || !c.ui.length) return;
-    const ok = await saveNow();
+    const ok = await saveNow(c);
     if (!ok) toast('Could not save this chat to your browser storage (full or blocked?). Export a backup in Settings → Data.', 9000);
     try { state.chats = await OS.store.chats(); } catch (e) {}
     renderSidebar();
-    try { localStorage.setItem('os.last', c.id); } catch (e) {}
+    if (state.chat === c) { try { localStorage.setItem('os.last', c.id); } catch (e) {} }
     try { if (!localStorage.getItem('os.persist')) OS.store.persist().then((g) => { try { localStorage.setItem('os.persist', g ? '1' : '0'); } catch (e) {} }); } catch (e) {}
   }
   function chatMatches(c, q) {
@@ -258,19 +282,27 @@
     if (String(c.title).toLowerCase().includes(q)) return true;
     return (c.ui || []).some((m) => (m.text && String(m.text).toLowerCase().includes(q)) || (m.blocks && m.blocks.some((b) => b.type === 'text' && String(b.text).toLowerCase().includes(q))));
   }
+  /* Saved chats, with live (running / on screen) chats swapped in so a brand-new running chat is listed immediately. */
+  function sidebarChats() {
+    const by = new Map(state.chats.map((c) => [c.id, c]));
+    for (const r of runs.values()) by.set(r.chat.id, r.chat);
+    if (state.chat && state.chat.ui.length) by.set(state.chat.id, state.chat);
+    return [...by.values()].sort((a, b) => b.updated - a.updated);
+  }
   function renderSidebar() {
     const list = $('#chatList');
     const q = state.chatFilter.trim();
-    const items = state.chats.filter((c) => chatMatches(c, q));
+    const items = sidebarChats().filter((c) => chatMatches(c, q));
     list.innerHTML = items.length
       ? items.map((c) => {
         const on = state.chat && c.id === state.chat.id ? ' on' : '';
         if (state.editingChat === c.id) return `<div class="citem editing${on}"><input class="ren" data-id="${c.id}" value="${esc(c.title)}" maxlength="80" aria-label="Chat title"></div>`;
-        return `<div class="citem${on}" data-action="open-chat" data-id="${c.id}"><span>${esc(c.title)}</span><button class="del" data-action="rename-chat" data-id="${c.id}" title="Rename">${ic('pencil')}</button><button class="del" data-action="del-chat" data-id="${c.id}" title="Delete">${ic('trash')}</button></div>`;
+        const pip = runs.has(c.id) ? '<i class="runpip" title="Working in the background"></i>' : state.unread.has(c.id) ? '<i class="unreadpip" title="Finished while you were away"></i>' : '';
+        return `<div class="citem${on}" data-action="open-chat" data-id="${c.id}">${pip}<span>${esc(c.title)}</span><button class="del" data-action="rename-chat" data-id="${c.id}" title="Rename">${ic('pencil')}</button><button class="del" data-action="del-chat" data-id="${c.id}" title="Delete">${ic('trash')}</button></div>`;
       }).join('')
       : `<div class="muted" style="padding:10px;font-size:13px">${q ? 'No chats match “' + esc(q) + '”' : 'No chats yet'}</div>`;
     $('#chatTitle').textContent = state.chat ? state.chat.title : 'New chat';
-    $('#clearChats').hidden = !state.chats.length;
+    $('#clearChats').hidden = !sidebarChats().length;
     const inp = $('.ren', list);
     if (inp) { inp.focus(); inp.select(); }
   }
@@ -279,28 +311,46 @@
     const v = String(value || '').trim();
     if (v) {
       await OS.store.renameChat(id, v);
+      const live = runs.get(id);
+      if (live) { live.chat.title = v; live.chat.renamed = true; }
       if (state.chat && state.chat.id === id) { state.chat.title = v; state.chat.renamed = true; }
     }
     state.chats = await OS.store.chats();
     renderSidebar();
   }
+  /* Stop a chat's run (and drop anything queued behind it). */
+  function stopRun(r, { deleted = false } = {}) {
+    if (!r) return;
+    r.queue.length = 0;
+    if (deleted) r.deleted = true;
+    r.stopped = true;
+    try { r.ac.abort(); } catch (e) {}
+  }
   async function deleteChat(id) {
-    if (state.busy && state.chat && state.chat.id === id) return toast('Stop the current run first.');
-    const copy = await OS.store.getChat(id);
+    const live = runs.get(id);
+    const copy = live ? JSON.parse(JSON.stringify(live.chat)) : await OS.store.getChat(id);
+    if (live) stopRun(live, { deleted: true });
     await OS.store.deleteChat(id);
+    state.unread.delete(id);
     state.chats = await OS.store.chats();
-    if (state.chat && state.chat.id === id) newChat(); else renderSidebar();
-    if (copy) toast('Chat deleted', 9000, { label: 'Undo', run: async () => { await OS.store.saveChat(copy); state.chats = await OS.store.chats(); renderSidebar(); } });
+    if (state.chat && state.chat.id === id) { state.chat = blankChat(); renderAll(); syncBusyUI(); } else renderSidebar();
+    if (copy && copy.ui && copy.ui.length) {
+      copy.ui.forEach((m) => { if (m.role === 'assistant' && !m.done) { m.done = true; m.stopped = true; } });
+      toast('Chat deleted', 9000, { label: 'Undo', run: async () => { await OS.store.saveChat(copy); state.chats = await OS.store.chats(); renderSidebar(); } });
+    }
   }
   async function clearAllChats() {
-    if (state.busy) return toast('Stop the current run first.');
     const all = await OS.store.chats();
-    if (!all.length) return toast('There are no saved chats.');
-    if (!confirm(`Delete all ${all.length} chat${all.length > 1 ? 's' : ''}? Your files and memory are not touched.`)) return;
+    const live = [...runs.values()];
+    if (!all.length && !live.length) return toast('There are no saved chats.');
+    if (!confirm(`Delete all ${Math.max(all.length, live.length)} chat${all.length > 1 ? 's' : ''}?${live.length ? ' Runs that are still working will be stopped.' : ''} Your files and memory are not touched.`)) return;
+    live.forEach((r) => stopRun(r, { deleted: true }));
     await OS.store.clearChats();
     state.chats = [];
+    state.unread.clear();
     try { localStorage.removeItem('os.last'); } catch (e) {}
-    newChat();
+    state.chat = blankChat();
+    renderAll(); syncBusyUI();
     toast(`Deleted ${all.length} chat${all.length > 1 ? 's' : ''}`, 12000, { label: 'Undo', run: async () => { await OS.store.putChatsRaw(all); state.chats = await OS.store.chats(); renderSidebar(); } });
   }
 
@@ -377,6 +427,7 @@
     let h = '';
     const hasTools = m.blocks.some((b) => b.type === 'tool');
     if (running || (hasTools && m.phases && m.phases.length > 1 && !m.done)) h += phaseBar(m, running);
+    if (running && m.draft) h += `<div class="draft"><div class="dh"><span class="spin"></span><b>Writing your document</b><em>${(m.draft.words || 0).toLocaleString()} words</em></div><pre>${esc(String(m.draft.text || '').slice(-1200))}</pre></div>`;
     let group = [];
     const flush = () => {
       if (!group.length) return;
@@ -399,7 +450,7 @@
       else if (b.type === 'thinking' && b.text.trim()) { const bi = m.blocks.indexOf(b), open = b.open !== undefined ? b.open : running && b === m.blocks[m.blocks.length - 1]; h += `<details class="think" data-bi="${bi}"${open ? ' open' : ''}><summary>Thinking</summary><div>${esc(b.text)}</div></details>`; }
     }
     flush();
-    if (running && !m.blocks.length) h += '<div class="muted" style="display:flex;gap:10px;align-items:center"><span class="spin"></span> Thinking…</div>';
+    if (running && !m.blocks.length && !m.draft) h += `<div class="muted" style="display:flex;gap:10px;align-items:center"><span class="spin"></span> <span class="wait">${esc(m.status || 'Thinking…')}</span></div>`;
     if (m.files && m.files.length) {
       const order = m.deliver && m.deliver.files ? m.deliver.files : [];
       const files = [...m.files].sort((a, b) => order.indexOf(b) - order.indexOf(a));
@@ -470,12 +521,25 @@
       case 'file': if (!m.files.includes(ev.path)) m.files.push(ev.path); m.fileMeta[ev.path] = { size: ev.size, v: slimV(ev.verification) }; OS.store._emit(); break;
       case 'phase': { m.phase = ev.phase; const n = ev.phase === 'review' ? 'improve' : ev.phase; if (!m.phases.includes(n)) m.phases.push(n); break; }
       case 'status': m.status = ev.text; break;
-      case 'deliver': m.deliver = { summary: ev.summary, files: ev.files }; break;
+      case 'draft': m.draft = { text: ev.text, words: ev.words }; break;
+      case 'draft-clear': delete m.draft; break;
+      case 'deliver': delete m.draft; m.deliver = { summary: ev.summary, files: ev.files }; break;
       case 'usage': m.tokens = (m.tokens || 0) + (ev.out || 0); break;
-      case 'toast': toast(ev.text, 5000); break;
+      case 'toast': toast((state.chat === chat ? '' : '[' + chat.title.slice(0, 24) + '] ') + ev.text, 5000); break;
     }
+    if (state.chat !== chat) return; // running in the background: state is kept, the screen is left alone
     if (ev.type === 'phase' || ev.type === 'status') $('#statusLine').textContent = m.status || '';
-    if (state.chat === chat) scheduleUpdate();
+    // high-frequency updates patch just the changed text instead of re-rendering the whole message
+    const i = chat.ui.indexOf(m);
+    if (ev.type === 'status') {
+      const el = $(`.msg[data-i="${i}"] .phases .st`) || $(`.msg[data-i="${i}"] .wait`);
+      if (el) { el.textContent = m.status; return; }
+    }
+    if (ev.type === 'draft') {
+      const box = $(`.msg[data-i="${i}"] .draft`);
+      if (box) { $('pre', box).textContent = String(m.draft.text || '').slice(-1200); $('em', box).textContent = (m.draft.words || 0).toLocaleString() + ' words'; const pre = $('pre', box); pre.scrollTop = pre.scrollHeight; const st = $(`.msg[data-i="${i}"] .phases .st`); if (st && m.status) st.textContent = m.status; return; }
+    }
+    scheduleUpdate();
   }
   const slimV = (v) => { if (!v) return {}; const o = { ...v }; delete o.files; delete o.titles; delete o.preview; return o; };
   function trimResult(r) {
@@ -487,14 +551,28 @@
   }
 
   /* ---------------- sending ---------------- */
-  function setBusy(b) {
-    state.busy = b;
+  /* Keep the composer in step with the chat on screen: Stop when it's working and the box is empty,
+     Send (queues the message) when there's something typed. */
+  function syncBusyUI() {
+    const r = viewRun();
+    const typed = !!($('#input').value.trim() || state.atts.length);
+    const stopMode = !!r && !typed;
     const btn = $('#sendBtn');
-    btn.classList.toggle('stop', b);
-    btn.innerHTML = b ? ic('stop') : ic('send');
-    btn.setAttribute('aria-label', b ? 'Stop' : 'Send');
+    btn.classList.toggle('stop', stopMode);
+    btn.innerHTML = stopMode ? ic('stop') : ic('send');
+    btn.setAttribute('aria-label', stopMode ? 'Stop' : r ? 'Queue message' : 'Send');
+    btn.title = stopMode ? 'Stop this chat' : r ? 'Queue this message — it runs when the current task finishes' : 'Send';
     btn.disabled = false;
-    if (!b) $('#statusLine').textContent = '';
+    const sb = $('#stopBtn');
+    if (sb) sb.hidden = !(r && typed);
+    $('#statusLine').textContent = r && r.msg ? r.msg.status || '' : '';
+    renderQueue();
+  }
+  function renderQueue() {
+    const el = $('#queueTray');
+    if (!el) return;
+    const r = viewRun();
+    el.innerHTML = r && r.queue.length ? r.queue.map((q, i) => `<span class="attchip big queued">${ic('list')}Queued: ${esc(q.text.slice(0, 46))}${q.text.length > 46 ? '…' : ''}<button data-action="rm-queue" data-i="${i}" aria-label="Remove from queue">${ic('x')}</button></span>`).join('') : '';
   }
   async function slash(t) {
     const m = t.match(/^\/(\w+)\s*([\s\S]*)$/);
@@ -508,38 +586,53 @@
     return false;
   }
   async function send(text, opts = {}) {
-    if (state.busy) return false;
+    const chat = opts.chat || state.chat;
     text = (text || '').trim();
     if (!opts.atts && !opts.agentText && text.startsWith('/') && (await slash(text))) return true;
     if (!text && !(opts.atts ? opts.atts.length : state.atts.length)) return false;
+    // This chat is already working: line the message up behind the current task instead of blocking.
+    if (runs.has(chat.id)) {
+      const atts = opts.atts || state.atts.splice(0);
+      renderAtts();
+      runs.get(chat.id).queue.push({ text, atts, agentText: opts.agentText });
+      toast('Queued — it will run when the current task in this chat finishes.', 2600);
+      syncBusyUI();
+      return true;
+    }
+    // Claim the chat right away so a double-press can't start two runs.
+    const run = { chat, ac: new AbortController(), queue: opts.queue || [], msg: null, deleted: false, stopped: false, starting: true };
+    runs.set(chat.id, run);
+    const release = () => { if (runs.get(chat.id) === run) runs.delete(chat.id); syncBusyUI(); };
     // Pre-flight: never start a run we already know will fail, and never lose the user's text/attachments if so.
     if (state.conn !== 'ok') {
       toast('Checking the Ollama connection…', 1800);
-      if (!(await checkConn())) { toast("Ollama isn't connected yet — follow the steps in Settings → Connection.", 6500); openSettings('connection'); return false; }
+      if (!(await checkConn())) { release(); toast("Ollama isn't connected yet — follow the steps in Settings → Connection.", 6500); openSettings('connection'); return false; }
     }
-    if (!S.model) { toast(state.models.length ? 'Choose a model first' : 'Download a model first (Settings → Connection, step 3)', 5000); openSettings('connection'); return false; }
+    run.starting = false;
+    if (!S.model) { release(); toast(state.models.length ? 'Choose a model first' : 'Download a model first (Settings → Connection, step 3)', 5000); openSettings('connection'); return false; }
     const atts = opts.atts || state.atts.splice(0);
     renderAtts();
-    const chat = state.chat;
     let agentText = opts.agentText || text || 'Please look at the attached files.';
     if (!opts.agentText && atts.length) agentText += `\n\n[Attached files saved in the workspace: ${atts.map((a) => a.path).join(', ')} — use read_file / inspect_file to read them]`;
     const images = atts.filter((a) => a.b64).map((a) => a.b64);
     const userUi = { role: 'user', text: text || '(attachments)', atts: atts.map((a) => ({ name: a.name, path: a.path })), mi: chat.messages.length, agentText };
     chat.ui.push(userUi);
-    const msg = { role: 'assistant', blocks: [], files: [], fileMeta: {}, phases: [], phase: null, done: false, tokens: 0 };
+    const msg = { role: 'assistant', blocks: [], files: [], fileMeta: {}, phases: [], phase: null, done: false, tokens: 0, startedAt: Date.now() };
     chat.ui.push(msg);
+    run.msg = msg;
     if (chat.title === 'New chat') chat.title = (text || atts[0].name).slice(0, 54);
+    chat.updated = Date.now();
     renderSidebar();
-    renderThread();
-    setBusy(true);
-    state.abort = new AbortController();
+    if (state.chat === chat) renderThread();
+    syncBusyUI();
+    saveNow(chat).then(() => OS.store.chats().then((l) => { state.chats = l; renderSidebar(); })).catch(() => {}); // listed (and recoverable) from the first second
     let aborted = false;
-    const autosave = setInterval(() => { if (state.chat === chat) saveNow(); }, 4000);
+    const autosave = setInterval(() => { saveNow(chat); }, 4000);
     try {
-      await OS.agent.run({ chat, text: agentText, images, settings: S, signal: state.abort.signal, emit: (ev) => handle(msg, chat, ev), client });
+      await OS.agent.run({ chat, text: agentText, images, settings: S, signal: run.ac.signal, emit: (ev) => handle(msg, chat, ev), client });
     } catch (e) {
       if (e && e.name === 'AbortError') { aborted = true; msg.stopped = true; }
-      else { msg.error = OS.ollama.friendly(e, S.model); msg.errKind = e && e.name; if (msg.errKind === 'NetError') { state.conn = 'bad'; checkConn(); } }
+      else { msg.error = OS.ollama.friendly(e, S.model); msg.errKind = e && e.name; if (msg.errKind === 'NetError') { state.conn = 'bad'; setTimeout(checkConn, 0); } }
     } finally {
       clearInterval(autosave);
       const lastM = chat.messages[chat.messages.length - 1];
@@ -548,16 +641,29 @@
       if (msg.error && chat.messages.length === userUi.mi + 1) chat.messages.length = userUi.mi;
       msg.done = true;
       msg._newText = false;
-      setBusy(false);
-      if (state.chat === chat) { scheduleUpdate(); }
-      await persist();
+      delete msg.draft;
+      const viewing = state.chat === chat;
+      release();
+      if (viewing) scheduleUpdate();
+      if (!run.deleted) {
+        if (!viewing) {
+          state.unread.add(chat.id);
+          toast(msg.error ? `“${chat.title.slice(0, 30)}” stopped: ${msg.error.slice(0, 70)}` : aborted ? `“${chat.title.slice(0, 30)}” was stopped` : `✓ “${chat.title.slice(0, 34)}” is finished`, 9000, { label: 'Open', run: () => openChat(chat.id) });
+        }
+        await persist(chat);
+      }
       refreshWs();
+      // anything the user lined up behind this task runs next
+      if (!run.deleted && !aborted && !msg.error && run.queue.length) {
+        const nx = run.queue.shift();
+        setTimeout(() => send(nx.text, { chat, atts: nx.atts, agentText: nx.agentText, queue: run.queue }), 0);
+      }
     }
     return true;
   }
   function retry() {
-    if (state.busy) return;
     const c = state.chat;
+    if (!c || isRunning(c)) return;
     let i = c.ui.length - 1;
     while (i >= 0 && c.ui[i].role !== 'user') i--;
     if (i < 0) return;
@@ -566,7 +672,7 @@
     c.ui.length = i;
     send(u.text, { agentText: u.agentText, atts: [] });
   }
-  function stop() { if (state.abort) state.abort.abort(); }
+  function stop() { stopRun(viewRun()); syncBusyUI(); }
 
   /* ---------------- attachments ---------------- */
   async function ingest(fileList, attach = true) {
@@ -585,6 +691,7 @@
     if (!attach) toast(`Uploaded ${fileList.length} file${fileList.length > 1 ? 's' : ''} to uploads/`);
   }
   function renderAtts() {
+    setTimeout(syncBusyUI, 0);
     $('#attTray').innerHTML = state.atts.map((a, i) => `<span class="attchip big">${ic(ftype(a.path)[0])}${esc(a.name)}<button data-action="rm-att" data-i="${i}" aria-label="Remove">${ic('x')}</button></span>`).join('');
   }
 
@@ -690,14 +797,20 @@
       <hr class="sep">
       <div class="row2">${inp('temperature', 'Temperature', 'number', 'step="0.05" min="0" max="2"', 'Lower = more precise and consistent (0.2–0.5 recommended for files).')}
       <div class="field"><label>Context window (tokens)</label><select data-s="numCtx">${[4096, 8192, 16384, 32768, 65536, 131072].map((n) => `<option value="${n}"${+S.numCtx === n ? ' selected' : ''}>${n.toLocaleString()}</option>`).join('')}</select><small>Bigger lets the agent hold more files in mind but uses more RAM. If a model fails to load, lower this.</small></div></div>
-      <div class="row2">${inp('maxSteps', 'Max agent steps per request', 'number', 'min="1" max="80"')}${inp('numPredict', 'Max tokens per reply (-1 = unlimited)', 'number')}</div>
+      <div class="row2">${inp('maxSteps', 'Max agent steps per request', 'number', 'min="1" max="80"')}${inp('numPredict', 'Max tokens per reply', 'number', 'min="256"', '8192 is a good cap. -1 means unlimited, which lets a looping model write for hours.')}</div>
       <div class="row2"><div class="field"><label>Tool calling</label><select data-s="toolMode"><option value="auto"${S.toolMode === 'auto' ? ' selected' : ''}>Auto (native, falls back to text)</option><option value="native"${S.toolMode === 'native' ? ' selected' : ''}>Native only</option><option value="prompt"${S.toolMode === 'prompt' ? ' selected' : ''}>Text mode (works with any model)</option></select><small>Text mode teaches the model a &lt;tool_call&gt; format, so models without native tool support still work.</small></div>${inp('keepAlive', 'Keep model loaded', 'text', '', 'e.g. 30m, 1h, -1')}</div>
       ${sw('think', 'Show reasoning', 'For thinking-capable models: stream their reasoning in a collapsible block.')}
       <div class="note"><b>Choosing a model.</b> Pick one tagged <b>tools</b> on ollama.com for the best file-building results. Bigger models produce noticeably better documents, spreadsheets and code. What a model will or won't do is decided by the model itself — this app adds no filters on top.</div>`;
     if (t === 'agent') return `
       <div class="field"><label>Default mode</label><select data-s="persona">${Object.entries(OS.agent.PERSONAS).map(([k, v]) => `<option value="${k}"${S.persona === k ? ' selected' : ''}>${v.name}</option>`).join('')}</select><small>Tunes the agent's focus: Writer, Analyst, Developer or Designer.</small></div>
+      <div class="note"><b>Speed.</b> These make runs much faster. Leave them on unless you're debugging.</div>
+      ${sw('quickMode', 'Quick mode for simple documents', 'A request like “make a PDF about …” is written in one streamed pass (no tool schemas, live progress) and built locally. Anything bigger uses the full agent.')}
+      ${sw('smartTools', 'Smart tool selection', 'Only show the model the tools a request can plausibly need. Fewer tool definitions = a much smaller prompt = faster steps on local hardware.')}
+      ${sw('warmup', 'Pre-load the model', 'Load the selected model into memory in the background (when you open the app, switch models or click the message box) so your first request doesn’t wait for it.')}
+      <div class="row2">${inp('parallel', 'Parallel model requests', 'number', 'min="1" max="8"', 'How many chats may use the model at the same moment. Keep 1 unless Ollama runs with OLLAMA_NUM_PARALLEL; extra chats wait their turn and nothing is lost.')}${inp('stallSec', 'Give up after (seconds of silence)', 'number', 'min="30" max="1800"', 'If the model goes silent mid-answer this long, the step is stopped with a clear message instead of hanging forever.')}</div>
+      <hr class="sep">
       ${sw('agentMode', 'Agent tools', 'Let the model call tools to create, inspect and edit real files. Turn off for plain chat.')}
-      ${sw('selfReview', 'Self-review pass', 'After building, a second pass re-opens every file against your request and fixes problems.')}
+      ${sw('selfReview', 'Self-review pass', 'After a bigger build (2+ files or a long request), a second pass re-opens every file against your request and fixes problems. Skipped for small jobs, where it only adds waiting.')}
       ${sw('subAgents', 'Sub-agents (outsourcing)', 'The lead agent can hand self-contained jobs to specialist workers (researcher, coder, writer, designer, analyst, reviewer) — even on a different installed model.')}
       ${inp('subMaxSteps', 'Max steps per sub-agent', 'number', 'min="3" max="30"')}
       ${sw('webAccess', 'Web tools', 'Allow web_search and web_fetch. CORS-friendly sources (Wikipedia, APIs, GitHub raw) work directly.')}
@@ -783,7 +896,8 @@
     setPath(k, v);
     saveSettings();
     if (k === 'theme') applyTheme();
-    if (k === 'model') { renderModelSel(); updateBadge(); showCaps(); }
+    if (k === 'model') { renderModelSel(); updateBadge(); showCaps(); warmModel(); }
+    if (k === 'numCtx' || k === 'keepAlive') { clearTimeout(onSettingInput.w); onSettingInput.w = setTimeout(warmModel, 1200); }
     if (['toolMode', 'agentMode'].includes(k)) { updateBadge(); syncToggles(); }
     if (['persona', 'selfReview', 'think'].includes(k)) syncToggles();
     if (k === 'memoryOn') { const x = $('#memCount'); if (x) x.style.opacity = v ? 1 : 0.4; }
@@ -870,7 +984,7 @@
     if (reload) location.reload();
   }
   async function eraseEverything() {
-    if (state.busy) return toast('Stop the current run first.');
+    if (anyBusy()) return toast('Stop the running chats first.');
     if (!confirm('Erase EVERYTHING on this device — all chats, files, memory notes and settings?\n\nTip: download a backup first (Cancel, then Settings → Data).')) return;
     if (!confirm('This cannot be undone. Erase everything now?')) return;
     await OS.store.clearChats(); await OS.store.clear(); await OS.store.memClear();
@@ -911,7 +1025,7 @@
       case 'pull-model': pullModel(d.model); break;
       case 'pull-custom': { const i = $('#pullName'); pullModel(i && i.value); break; }
       case 'cancel-pull': { const r = state.pulls.get(d.model); if (r && r.ac) r.ac.abort(); break; }
-      case 'use-model': S.model = d.model; saveSettings(); renderModelSel(); updateBadge(); rerenderSettingsBody(); toast('Now using ' + d.model); break;
+      case 'use-model': S.model = d.model; saveSettings(); renderModelSel(); updateBadge(); rerenderSettingsBody(); toast('Now using ' + d.model); warmModel(); break;
       case 'del-model': deleteModel(d.model); break;
       case 'reset-url': S.baseUrl = DEFAULTS.baseUrl; saveSettings(); { const f = $('input[data-s=baseUrl]'); if (f) f.value = S.baseUrl; } client.showCache = {}; checkConn(); break;
       case 'mem-add': { const t2 = $('#memNew'); if (t2 && t2.value.trim()) { await OS.memory.add(t2.value.trim(), { source: 'user' }); t2.value = ''; await refreshMem(); renderMemList(); } break; }
@@ -950,7 +1064,8 @@
       case 'test-conn': testConn(); break;
       case 'goto-memory': openSettings('memory'); break;
       case 'suggest': { const i = $('#input'); i.value = SUGGEST[+d.i].p; autosize(); i.focus(); break; }
-      case 'rm-att': state.atts.splice(+d.i, 1); renderAtts(); break;
+      case 'rm-att': state.atts.splice(+d.i, 1); renderAtts(); syncBusyUI(); break;
+      case 'rm-queue': { const r = viewRun(); if (r) { r.queue.splice(+d.i, 1); renderQueue(); } break; }
       case 'toggle-folder': if (state.open.has(d.path)) state.open.delete(d.path); else state.open.add(d.path); renderTree(); break;
       case 'del-folder': e.stopPropagation(); if (confirm('Delete folder ' + d.path + ' and everything in it?')) { await OS.store.removeTree(d.path); refreshWs(); } break;
       case 'export-ws': downloadAll(); break;
@@ -990,7 +1105,7 @@
   $('#openMemory').onclick = () => openSettings('memory');
   $('#chatTitle').ondblclick = () => { if (state.chat && state.chat.ui.length) { state.editingChat = state.chat.id; renderSidebar(); $('#app').classList.add('side-open'); } };
   addEventListener('os-memory', () => { refreshMem(); if (!$('#modal').hidden && settingsTab === 'memory') renderMemList(); });
-  addEventListener('beforeunload', () => { if (state.chat && state.busy) saveNow(); });
+  addEventListener('beforeunload', () => { for (const r of runs.values()) saveNow(r.chat); });
 
   $('#newChat').onclick = newChat;
   $('#menuBtn').onclick = () => $('#app').classList.add('side-open');
@@ -1005,22 +1120,24 @@
   $('#wsSearch').oninput = (e) => { state.filter = e.target.value; renderTree(); };
   $('#attachBtn').onclick = () => { $('#fileIn').dataset.mode = 'att'; $('#fileIn').click(); };
   $('#fileIn').onchange = (e) => { const f = [...e.target.files]; const att = e.target.dataset.mode !== 'ws'; e.target.value = ''; if (f.length) ingest(f, att); };
-  $('#modelSel').onchange = (e) => { S.model = e.target.value; saveSettings(); updateBadge(); };
+  $('#modelSel').onchange = (e) => { S.model = e.target.value; saveSettings(); updateBadge(); warmModel(); };
   $('#personaSel').onchange = (e) => { S.persona = e.target.value; saveSettings(); };
   $('#tgAgent').onchange = (e) => { S.agentMode = e.target.checked; saveSettings(); updateBadge(); };
   $('#tgReview').onchange = (e) => { S.selfReview = e.target.checked; saveSettings(); };
   $('#tgThink').onchange = (e) => { S.think = e.target.checked; saveSettings(); };
-  $('#sendBtn').onclick = () => (state.busy ? stop() : doSend());
+  $('#sendBtn').onclick = () => (viewRun() && !($('#input').value.trim() || state.atts.length) ? stop() : doSend());
+  $('#stopBtn').onclick = stop;
   async function doSend() {
     const i = $('#input'), v = i.value;
-    i.value = ''; autosize();
+    i.value = ''; autosize(); syncBusyUI();
     const ok = await send(v);
-    if (ok === false && !i.value) { i.value = v; autosize(); }
+    if (ok === false && !i.value) { i.value = v; autosize(); syncBusyUI(); }
   }
-  $('#input').addEventListener('input', autosize);
+  $('#input').addEventListener('input', () => { autosize(); syncBusyUI(); });
+  $('#input').addEventListener('focus', () => { if (!anyBusy()) warmModel(); }, { once: false });
   $('#input').addEventListener('keydown', (e) => {
     const touch = matchMedia('(pointer:coarse)').matches;
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) { e.preventDefault(); if (!state.busy) doSend(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) { e.preventDefault(); doSend(); }
   });
   $('#input').addEventListener('paste', (e) => { const fs = [...(e.clipboardData ? e.clipboardData.files : [])]; if (fs.length) { e.preventDefault(); ingest(fs, true); } });
   let dragN = 0;
@@ -1038,7 +1155,7 @@
   async function boot() {
     applyTheme();
     syncToggles();
-    setBusy(false);
+    syncBusyUI();
     renderModelSel();
     try {
       state.chats = await OS.store.chats();

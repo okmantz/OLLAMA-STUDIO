@@ -377,3 +377,17 @@ details.more[open]>summary{margin-bottom:8px}
 .note{font-size:12.8px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
 .dtabs,.dhead{flex:none}.dtab{flex:none}
 .wbody a,.wb a{color:var(--accent)}
+
+/* ---- v2.1: background chats, queue, live draft ---- */
+.runpip{width:8px;height:8px;border-radius:50%;flex:none;border:2px solid var(--line2);border-top-color:var(--accent);animation:rot .8s linear infinite;box-sizing:content-box}
+.unreadpip{width:8px;height:8px;border-radius:50%;flex:none;background:var(--ok,#34d399);box-shadow:0 0 0 3px rgba(52,211,153,.18)}
+#queueTray{display:flex;flex-wrap:wrap;gap:6px;padding:0 2px}
+#queueTray:empty{display:none}
+.attchip.queued{background:var(--panel3);border:1px dashed var(--line2);color:var(--muted)}
+#stopBtn{font-size:12px;font-weight:600;color:var(--bad,#f87171);padding:4px 8px;border-radius:8px;border:1px solid var(--line2)}
+#stopBtn:hover{background:var(--panel2)}
+.draft{border:1px solid var(--line);border-radius:14px;background:var(--panel);overflow:hidden;margin:2px 0}
+.draft .dh{display:flex;align-items:center;gap:10px;padding:9px 12px;font-size:13px;border-bottom:1px solid var(--line)}
+.draft .dh b{font-weight:600}.draft .dh em{margin-left:auto;font-style:normal;color:var(--muted);font-size:12px}
+.draft pre{margin:0;padding:10px 12px;max-height:150px;overflow:auto;white-space:pre-wrap;word-break:break-word;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
+@keyframes rot{to{transform:rotate(360deg)}}
